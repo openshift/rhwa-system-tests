@@ -351,11 +351,15 @@ const (
 
 	// TestRemediationRetryLimit is the template strategy's retry count. The strategy
 	// is a no-op Wait, so the specs end remediation by restarting kubelet rather than
-	// by any real remediator action.
+	// by any real remediator action. Mirrors the value hardcoded in the NHC suite's
+	// nhc_helpers.go (setupTestRemediationResources), which declares no constant
+	// for it.
 	TestRemediationRetryLimit = int64(1)
-	// TestRemediationStrategyTimeout is the template strategy's timeout. Mirrors nhcparams.
+	// TestRemediationStrategyTimeout is the template strategy's timeout. Mirrors the
+	// value hardcoded in the NHC suite's nhc_helpers.go.
 	TestRemediationStrategyTimeout = "5m0s"
-	// TestRemediationStrategyType is the template strategy's type: Wait. Mirrors nhcparams.
+	// TestRemediationStrategyType is the template strategy's type: Wait. Mirrors the
+	// value hardcoded in the NHC suite's nhc_helpers.go.
 	TestRemediationStrategyType = "Wait"
 
 	// TestRemediationCRDEstablishedTimeout is the maximum wait for the TestRemediation
