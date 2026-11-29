@@ -269,7 +269,6 @@ const (
 	// by the control-plane variant of the lease interop test (OCP-66801), so its events
 	// are distinguishable from the worker variant's on a shared cluster.
 	NHCLeaseInteropCPReason = "system-tests NHC lease interop validation on control-plane (RHWA-1255)"
-
 	// NHCGroup is the API group of NodeHealthCheck CRs, for unstructured access from
 	// this suite: the NMO suite has no typed NHC API and the NHC suite's helpers are
 	// package-private there. Mirrors nhcparams (tests/nhc-operator/internal/
@@ -396,6 +395,12 @@ const (
 	// the lease interop test whose maintenance is blocked by the NHC-held lease
 	// (OCP-65652).
 	NHCLeaseBlockedReason = "system-tests NMO maintenance blocked by NHC lease (RHWA-1255)"
+
+	// NHCLeaseCPBlockedReason is the control-plane variant's spec.reason set on the
+	// NodeMaintenance CR whose maintenance is blocked by the NHC-held lease
+	// (OCP-66800). Each scenario records its own reason (see
+	// newNodeMaintenanceWithReason).
+	NHCLeaseCPBlockedReason = "system-tests NMO maintenance blocked by NHC lease on control-plane (RHWA-1255)"
 
 	// NHCLeaseBlockedErrorPrefix is the prefix of the status.lastError NMO writes on a
 	// NodeMaintenance that cannot take the node lease because a different owner holds

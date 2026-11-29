@@ -317,15 +317,24 @@ func assertNodeCordonAndTaint(nodeName string, expectCordoned bool, timeout time
 	}, timeout, nmoparams.DefaultPollInterval).Should(Succeed())
 }
 
-func assertDrainCompleted(ctx context.Context, nmCRName string) {
-	currentNM := &nmov1beta1.NodeMaintenance{}
-	ExpectWithOffset(1, APIClient.Get(ctx, client.ObjectKey{Name: nmCRName}, currentNM)).To(Succeed())
-	ExpectWithOffset(1, currentNM.Status.Phase).To(Equal(nmov1beta1.MaintenanceSucceeded),
-		"Maintenance phase should be Succeeded")
-	ExpectWithOffset(1, currentNM.Status.DrainProgress).To(Equal(nmoparams.DrainProgressComplete),
-		"Drain progress should be 100%%")
-	ExpectWithOffset(1, currentNM.Status.PendingPods).To(BeEmpty(),
-		"No pods should be pending eviction")
+func assertDrainCompleted(ctx context.Context, nmCRName string, budget ...time.Duration) {
+	GinkgoHelper()
+	timeout := nmoparams.MaintenanceTimeout
+	if len(budget) > 0 {
+		timeout = budget[0]
+	}
+
+	Eventually(func(assertion Gomega) {
+		currentNM := &nmov1beta1.NodeMaintenance{}
+		assertion.Expect(APIClient.Get(ctx, client.ObjectKey{Name: nmCRName}, currentNM)).To(Succeed())
+		assertion.Expect(currentNM.Status.Phase).To(Equal(nmov1beta1.MaintenanceSucceeded),
+			"Maintenance phase should be Succeeded")
+		assertion.Expect(currentNM.Status.DrainProgress).To(Equal(nmoparams.DrainProgressComplete),
+			"Drain progress should be 100%%")
+		assertion.Expect(currentNM.Status.PendingPods).To(BeEmpty(),
+			"No pods should be pending eviction")
+	}, timeout, nmoparams.DefaultPollInterval).Should(Succeed(),
+		"NodeMaintenance %s did not report a completed drain", nmCRName)
 }
 
 func assertMaintenanceEvent(ctx context.Context, nmCRName, expectedReason string) {

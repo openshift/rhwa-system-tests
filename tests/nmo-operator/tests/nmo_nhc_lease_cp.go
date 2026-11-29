@@ -157,7 +157,7 @@ var _ = Describe("NMO+NHC Node Lease Interop on Control-Plane",
 				// target is control-plane, so the cleanup runs on the control-plane
 				// budgets with the unschedulable-taint check.
 				DeferCleanup(func() {
-					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, kubeletStopped, true)
+					recoverLeaseTestNode(targetNodeName, nmCRName, kubeletStopped, true)
 				})
 
 				By(fmt.Sprintf("Creating NodeMaintenance CR %s for node %s", nmCRName, targetNodeName))
@@ -169,7 +169,7 @@ var _ = Describe("NMO+NHC Node Lease Interop on Control-Plane",
 				// A control-plane drain can outlast the worker-scale maintenance
 				// timeout; the quorum spec gives the identical wait the
 				// control-plane budget.
-				assertMaintenanceSucceededWithTimeout(
+				assertMaintenanceSucceeded(
 					ctx, nmCRName, targetNodeName, nmoparams.ControlPlaneMaintenanceTimeout)
 
 				By("Verifying NMO holds the node lease")
