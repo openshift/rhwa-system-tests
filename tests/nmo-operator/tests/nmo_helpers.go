@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -16,9 +17,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nmov1beta1 "github.com/medik8s/node-maintenance-operator/api/v1beta1"
+	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/deployment"
 
 	"github.com/medik8s/system-tests/tests/internal/helpers"
 	. "github.com/medik8s/system-tests/tests/internal/medik8sinittools"
+	"github.com/medik8s/system-tests/tests/internal/medik8sparams"
 	"github.com/medik8s/system-tests/tests/nmo-operator/internal/nmoparams"
 )
 
@@ -134,31 +137,84 @@ func newNodeMaintenanceWithReason(name, nodeName, reason string) *nmov1beta1.Nod
 }
 
 // waitForMaintenanceSucceeded blocks until the named NodeMaintenance reaches the Succeeded
-// phase, re-fetching the CR each poll and failing fast on unexpected errors.
-func waitForMaintenanceSucceeded(ctx context.Context, name string) {
+// phase, re-fetching the CR each poll and failing fast when the CR disappears mid-wait.
+// The optional budget overrides the default worker-scale MaintenanceTimeout; the
+// control-plane lease interop variant passes ControlPlaneMaintenanceTimeout, because
+// control-plane drains are slower than worker drains.
+func waitForMaintenanceSucceeded(ctx context.Context, name string, budget ...time.Duration) {
 	GinkgoHelper()
+	timeout := nmoparams.MaintenanceTimeout
+	if len(budget) > 0 {
+		timeout = budget[0]
+	}
 
 	Eventually(func() (nmov1beta1.MaintenancePhase, error) {
 		current := &nmov1beta1.NodeMaintenance{}
-		if err := APIClient.Get(ctx, client.ObjectKey{Name: name}, current); err != nil {
-			return "", fmt.Errorf("getting NodeMaintenance %s: %w", name, err)
+		getErr := APIClient.Get(ctx, client.ObjectKey{Name: name}, current)
+		if errors.IsNotFound(getErr) {
+			// The CR we are waiting on is gone -- no point retrying, fail immediately.
+			return "", StopTrying(fmt.Sprintf(
+				"NodeMaintenance %s disappeared while awaiting Succeeded phase", name)).Wrap(getErr)
+		}
+
+		if getErr != nil {
+			return "", fmt.Errorf("getting NodeMaintenance %s: %w", name, getErr)
 		}
 
 		return current.Status.Phase, nil
-	}, nmoparams.MaintenanceTimeout, nmoparams.DefaultPollInterval).Should(Equal(nmov1beta1.MaintenanceSucceeded),
+	}, timeout, nmoparams.DefaultPollInterval).Should(Equal(nmov1beta1.MaintenanceSucceeded),
 		"NodeMaintenance %s did not reach Succeeded phase", name)
 }
 
 // assertMaintenanceSucceeded verifies a node has fully entered maintenance, mirroring the
 // Python is_maintenance_succeeded helper: the NodeMaintenance reaches Succeeded, the node is
-// cordoned and carries the drain taint, and the drain has completed (all pods evicted). This
-// also guarantees the node is Unschedulable, which is what lets a subsequent
-// selectSchedulableWorker deterministically pick a different node for a name-collision test.
-func assertMaintenanceSucceeded(ctx context.Context, name, nodeName string) {
+// cordoned and carries both maintenance NoSchedule taints, and the drain has completed (all
+// pods evicted). This also guarantees the node is Unschedulable, which is what lets a
+// subsequent selectSchedulableWorker deterministically pick a different node for a
+// name-collision test. The optional budget paces the waits, defaulting to the worker-scale
+// MaintenanceTimeout (see waitForMaintenanceSucceeded).
+func assertMaintenanceSucceeded(ctx context.Context, name, nodeName string, budget ...time.Duration) {
 	GinkgoHelper()
-	waitForMaintenanceSucceeded(ctx, name)
-	assertNodeCordonAndTaint(nodeName, true, nmoparams.MaintenanceTimeout)
-	assertDrainCompleted(ctx, name)
+	timeout := nmoparams.MaintenanceTimeout
+	if len(budget) > 0 {
+		timeout = budget[0]
+	}
+
+	waitForMaintenanceSucceeded(ctx, name, timeout)
+	assertNodeCordonAndTaint(nodeName, true, timeout)
+	assertNodeUnschedulableTaint(nodeName)
+	assertDrainCompleted(ctx, name, timeout)
+}
+
+// restartKubeletIfNotReadyBestEffort restarts kubelet over SSH when the node is NotReady,
+// warning and recording a report entry on failure instead of failing: it runs inside
+// DeferCleanup, where a failure would abort the cleanups registered after it. A node read
+// failure also triggers the restart attempt: starting an already-running kubelet is a
+// no-op, a missed restart is not.
+func restartKubeletIfNotReadyBestEffort(ctx context.Context, nodeName, reportEntryName string) {
+	node := &corev1.Node{}
+	getErr := APIClient.Get(ctx, client.ObjectKey{Name: nodeName}, node)
+	if getErr != nil || !helpers.IsNodeReady(node) {
+		if sshErr := helpers.StartKubeletSSHWithRetry(
+			ctx, APIClient, nodeName, nmoparams.RebootTimeout, GinkgoWriter.Printf,
+		); sshErr != nil {
+			GinkgoWriter.Printf("WARNING: failed to restart kubelet on node %s: %v\n", nodeName, sshErr)
+			AddReportEntry(reportEntryName, fmt.Sprintf("node %s: %v", nodeName, sshErr))
+		}
+	}
+}
+
+// assertNMODeploymentReady verifies the NMO controller deployment is Ready. Callers wrap
+// it with their own By() step so the Ginkgo output names the scenario-specific reason
+// for the check (a readiness precondition, or the control-plane lease variant's
+// pre-creation controller check).
+func assertNMODeploymentReady() {
+	GinkgoHelper()
+	nmoDeployment, err := deployment.Pull(
+		APIClient, nmoparams.OperatorDeploymentName, medik8sparams.OperatorNs)
+	Expect(err).ToNot(HaveOccurred(), "Failed to get NMO deployment")
+	Expect(nmoDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
+		"NMO deployment is not Ready")
 }
 
 // deleteNMBestEffort deletes the named NodeMaintenance and waits until it is gone. It is safe
