@@ -265,6 +265,11 @@ const (
 	// the NMO+NHC lease interop test (OCP-65651).
 	NHCLeaseInteropReason = "system-tests NHC lease interop validation (RHWA-1255)"
 
+	// NHCLeaseInteropCPReason is the spec.reason set on the NodeMaintenance CR created
+	// by the control-plane variant of the lease interop test (OCP-66801), so its events
+	// are distinguishable from the worker variant's on a shared cluster.
+	NHCLeaseInteropCPReason = "system-tests NHC lease interop validation on control-plane (RHWA-1255)"
+
 	// NHCGroup is the API group of NodeHealthCheck CRs, for unstructured access from
 	// this suite: the NMO suite has no typed NHC API and the NHC suite's helpers are
 	// package-private there. Mirrors nhcparams (tests/nhc-operator/internal/
@@ -298,6 +303,21 @@ const (
 	// NHC would refuse to remediate for lack of healthy nodes and the remediation half
 	// of the specs could never pass.
 	NHCLeaseMinWorkers = 2
+
+	// NHCLeaseMinMasters is the minimum number of eligible control-plane nodes the
+	// control-plane lease interop test requires: one is maintained and disrupted while
+	// at least one other stays healthy, so minHealthy 30% still lets NHC remediate once
+	// maintenance ends -- the control-plane counterpart of NHCLeaseMinWorkers. The
+	// candidates must carry the master role label the NHC CR selects on.
+	NHCLeaseMinMasters = 2
+
+	// NHCLeaseWorkerSelectorKey is the node label key the lease interop NHC CR selects
+	// on in the worker variants: every node carrying the worker role.
+	NHCLeaseWorkerSelectorKey = "node-role.kubernetes.io/worker"
+	// NHCLeaseMasterSelectorKey is the node label key the lease interop NHC CR selects
+	// on in the control-plane variant, matching the Python reference's selector
+	// override for test_nmo_node_lease_on_cp.
+	NHCLeaseMasterSelectorKey = "node-role.kubernetes.io/master"
 
 	// NHCPhaseEnabled is the NodeHealthCheck status.phase value meaning no ongoing remediation.
 	NHCPhaseEnabled = "Enabled"

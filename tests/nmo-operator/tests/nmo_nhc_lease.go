@@ -40,6 +40,9 @@ import (
 // both through the lease and through the exclude-from-remediation label NMO sets
 // on the node; both are removed at hand-over, so the window shows NMO maintenance
 // as a whole blocking remediation, with the lease as the mechanism under test.
+// The cordon is not a third blocker: NHC's node pool is a plain label-selector
+// list (the operator source filters neither cordoned nor drained nodes), so a
+// cordoned node stays in the pool and can contest the lease.
 // The spec requires both operators and skips when either is missing or when no
 // SSH key is available (kubelet restart is only possible over SSH: oc debug
 // cannot schedule on a node whose kubelet is down). All skip guards run before
@@ -97,20 +100,22 @@ var _ = Describe("NMO+NHC Node Lease Interop",
 			Expect(nhcDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
 				"NHC deployment is not Ready")
 
-			// Every skip guard has run: from here on the spec mutates cluster
-			// state, so a skipped run must leave the cluster untouched.
 			By("Checking enough eligible worker nodes are available")
 			requireLeaseEligibleWorkers(ctx)
 
+			// Every skip guard has run: from here on the spec mutates cluster
+			// state, so a skipped run must leave the cluster untouched.
 			By("Snapshotting pre-existing NodeHealthCheck CRs")
 			preservedNHCs := listAllNHCs(ctx)
 
-			By("Deleting every NodeHealthCheck CR so no other NHC competes for the node lease")
-			deleteAllNHCs(ctx, preservedNHCs)
-
+			// Registered before the deletion: a failure part-way through the
+			// deletion must still restore what was removed.
 			DeferCleanup(func() {
 				restorePreservedNHCs(preservedNHCs)
 			})
+
+			By("Deleting every NodeHealthCheck CR so no other NHC competes for the node lease")
+			deleteAllNHCs(ctx, preservedNHCs)
 
 			By("Creating the TestRemediation fixture the NHC CR will point at")
 			// Cleanup is registered before setup (it is idempotent and only
@@ -120,7 +125,7 @@ var _ = Describe("NMO+NHC Node Lease Interop",
 			DeferCleanup(func() {
 				cleanupLeaseTestRemediation(ctx, createdFixture)
 			})
-			createdFixture = setupLeaseTestRemediation(ctx)
+			setupLeaseTestRemediation(ctx, &createdFixture)
 
 			By("Removing leftover TestRemediation CRs from a previous interrupted run")
 			preCleanLeaseTestRemediationCRs(ctx)
@@ -144,7 +149,7 @@ var _ = Describe("NMO+NHC Node Lease Interop",
 				// must still delete the CRs and recover the node. kubeletStopped is
 				// read through the closure, so cleanup sees the latest value.
 				DeferCleanup(func() {
-					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, kubeletStopped)
+					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, kubeletStopped, false)
 				})
 
 				By(fmt.Sprintf("Creating NodeMaintenance CR %s for node %s", nmCRName, targetNodeName))
@@ -157,10 +162,11 @@ var _ = Describe("NMO+NHC Node Lease Interop",
 
 				By("Verifying NMO holds the node lease")
 				assertMaintenanceLease(ctx, targetNodeName, true)
-				createLeaseNHC(ctx)
+				createLeaseNHC(ctx, nmoparams.NHCLeaseWorkerSelectorKey)
 				verifyLeaseHeldByNMODuringDisruption(
 					ctx, targetNodeName, nmoparams.NHCLeaseCRName, timeline, &kubeletStopped)
-				verifyLeaseHandoverToNHC(ctx, targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, timeline)
+				verifyLeaseHandoverToNHC(ctx, targetNodeName, nmCRName, nmoparams.NHCLeaseCRName,
+					nmoparams.MaintenanceTimeout, timeline)
 				verifyLeaseReleaseAndRecovery(ctx, targetNodeName, nmoparams.NHCLeaseCRName, timeline)
 				AddReportEntry("lease-interop-timeline", timeline)
 			})
@@ -404,14 +410,17 @@ func leaseWindowHolds(ctx context.Context, nodeName, nhcName string) (bool, erro
 // becomes the lease holder. Same node, same kubelet-down state: this is the positive
 // control proving the negative window was not vacuous. The observed hand-over latency
 // is recorded in the timeline so the margin against the negative window's budget is
-// visible in the report.
+// visible in the report. The deletion budget is the caller's: a control-plane target
+// passes the control-plane maintenance timeout, since the deletion is control-plane
+// teardown (finalizer, uncordon, taint removal).
 func verifyLeaseHandoverToNHC(
-	ctx context.Context, nodeName, nmCRName, nhcName string, timeline map[string]string,
+	ctx context.Context, nodeName, nmCRName, nhcName string,
+	deleteTimeout time.Duration, timeline map[string]string,
 ) {
 	GinkgoHelper()
 	By(fmt.Sprintf("Deleting NodeMaintenance CR %s and waiting for removal", nmCRName))
 	nmDeletedAt := time.Now()
-	deleteAndWaitForNMCR(ctx, nmCRName, nmoparams.MaintenanceTimeout)
+	deleteAndWaitForNMCR(ctx, nmCRName, deleteTimeout)
 	timeline["nmDeleted"] = nmDeletedAt.UTC().Format(time.RFC3339)
 
 	By("Verifying NHC started remediating the node")
@@ -542,8 +551,13 @@ func waitForNHCLeaseHolder(ctx context.Context, nodeName, nhcName string) {
 // leave the node NotReady, and starting an already-running kubelet is a no-op. When
 // the spec never attempted a stop, the restart runs only if the node is NotReady or
 // its state cannot be read. Every step is best-effort with report entries, so one
-// failing step can never leave a worker NotReady for the rest of the suite.
-func recoverLeaseTestNode(nodeName, nmName, nhcName string, kubeletStopped bool) {
+// failing step can never leave a node NotReady for the rest of the suite. When the
+// target is a control-plane node, the NodeMaintenance deletion and the node recovery
+// run on the control-plane budgets, and the recovery check also covers the
+// node.kubernetes.io/unschedulable taint (mirroring the notready spec's control-plane
+// cleanup): worker-scale budgets are documented as insufficient for control-plane
+// teardown.
+func recoverLeaseTestNode(nodeName, nmName, nhcName string, kubeletStopped, controlPlane bool) {
 	cleanupCtx := context.Background()
 
 	By(fmt.Sprintf("Cleanup: deleting NodeHealthCheck CR %s if it still exists", nhcName))
@@ -555,7 +569,13 @@ func recoverLeaseTestNode(nodeName, nmName, nhcName string, kubeletStopped bool)
 	}
 
 	By(fmt.Sprintf("Cleanup: deleting NodeMaintenance CR %s if it still exists", nmName))
-	if !deleteNMBestEffort(cleanupCtx, nmName) {
+	nmDeleted := false
+	if controlPlane {
+		nmDeleted = deleteNMControlPlaneBestEffort(cleanupCtx, nmName)
+	} else {
+		nmDeleted = deleteNMBestEffort(cleanupCtx, nmName)
+	}
+	if !nmDeleted {
 		AddReportEntry("lease-interop-nm-cleanup-failed", nmName)
 	}
 
@@ -584,10 +604,17 @@ func recoverLeaseTestNode(nodeName, nmName, nhcName string, kubeletStopped bool)
 	}
 
 	By(fmt.Sprintf("Cleanup: waiting for node %s to become Ready, uncordoned and untainted", nodeName))
-	// The failure path gets the same budget as the happy path: a worker whose
+	// The failure path gets the same budget as the happy path: a node whose
 	// kubelet was stopped needs the reboot-scale recovery window, not the
-	// uncordon-scale one.
-	if recErr := waitForNodeRecoveryWithTimeoutBestEffort(cleanupCtx, nodeName, nmoparams.RebootTimeout); recErr != nil {
+	// uncordon-scale one. A control-plane target additionally gets the
+	// unschedulable-taint check the shared recovery helper omits.
+	var recErr error
+	if controlPlane {
+		recErr = waitForControlPlaneRecovery(cleanupCtx, nodeName)
+	} else {
+		recErr = waitForNodeRecoveryWithTimeoutBestEffort(cleanupCtx, nodeName, nmoparams.RebootTimeout)
+	}
+	if recErr != nil {
 		AddReportEntry("lease-interop-node-recovery-failed", fmt.Sprintf("node %s: %v", nodeName, recErr))
 	}
 }
@@ -596,24 +623,24 @@ func recoverLeaseTestNode(nodeName, nmName, nhcName string, kubeletStopped bool)
 // NHC CR points at: the two cluster-scoped CRDs, the TestRemediationTemplate CR, and
 // the RBAC that lets the NHC controller manage TestRemediation CRs. It mirrors
 // setupTestRemediationResources from the NHC suite (nhc_helpers.go), which is
-// package-private there; the constant values mirror nhcparams. It returns only the
-// objects this run created: pre-existing objects are left to their owner, and
-// teardown does not remove them.
-func setupLeaseTestRemediation(ctx context.Context) []leaseFixtureObject {
+// package-private there; the constant values mirror nhcparams. Each object this run
+// creates is appended to the caller-owned slice as soon as it is created, so a
+// failure part-way through setup still leaves the teardown with every object created
+// so far: pre-existing objects are left to their owner and never adopted.
+func setupLeaseTestRemediation(ctx context.Context, created *[]leaseFixtureObject) {
 	GinkgoHelper()
-	created := make([]leaseFixtureObject, 0, 5)
 	By("Creating TestRemediationTemplate CRD")
 	trtCRD := buildLeaseTestCRD(nmoparams.TestRemediationTemplateCRDName,
 		"TestRemediationTemplate", "testremediationtemplates", "testremediationtemplate", "trt")
 	if createLeaseFixtureIfAbsent(ctx, trtCRD, "TestRemediationTemplate CRD") {
-		created = append(created, leaseFixtureObject{obj: trtCRD, description: "TestRemediationTemplate CRD"})
+		*created = append(*created, leaseFixtureObject{obj: trtCRD, description: "TestRemediationTemplate CRD"})
 	}
 
 	By("Creating TestRemediation CRD")
 	trCRD := buildLeaseTestCRD(nmoparams.TestRemediationCRDName,
 		"TestRemediation", "testremediations", "testremediation", "tr")
 	if createLeaseFixtureIfAbsent(ctx, trCRD, "TestRemediation CRD") {
-		created = append(created, leaseFixtureObject{obj: trCRD, description: "TestRemediation CRD"})
+		*created = append(*created, leaseFixtureObject{obj: trCRD, description: "TestRemediation CRD"})
 	}
 
 	By("Waiting for both CRDs to become Established")
@@ -642,7 +669,7 @@ func setupLeaseTestRemediation(ctx context.Context) []leaseFixtureObject {
 		},
 	}
 	if createLeaseFixtureIfAbsent(ctx, trtCR, "TestRemediationTemplate CR") {
-		created = append(created, leaseFixtureObject{obj: trtCR, description: "TestRemediationTemplate CR"})
+		*created = append(*created, leaseFixtureObject{obj: trtCR, description: "TestRemediationTemplate CR"})
 	}
 
 	By("Creating RBAC for the NHC controller to manage TestRemediation CRs")
@@ -655,7 +682,7 @@ func setupLeaseTestRemediation(ctx context.Context) []leaseFixtureObject {
 		}},
 	}
 	if createLeaseFixtureIfAbsent(ctx, clusterRole, "ClusterRole") {
-		created = append(created, leaseFixtureObject{obj: clusterRole, description: "ClusterRole " +
+		*created = append(*created, leaseFixtureObject{obj: clusterRole, description: "ClusterRole " +
 			nmoparams.TestRemediationClusterRoleName})
 	}
 
@@ -673,11 +700,9 @@ func setupLeaseTestRemediation(ctx context.Context) []leaseFixtureObject {
 		},
 	}
 	if createLeaseFixtureIfAbsent(ctx, clusterRoleBinding, "ClusterRoleBinding") {
-		created = append(created, leaseFixtureObject{obj: clusterRoleBinding, description: "ClusterRoleBinding " +
+		*created = append(*created, leaseFixtureObject{obj: clusterRoleBinding, description: "ClusterRoleBinding " +
 			nmoparams.TestRemediationClusterRoleBindingName})
 	}
-
-	return created
 }
 
 // createLeaseFixtureIfAbsent creates obj when it does not already exist, reporting
@@ -723,12 +748,12 @@ func preCleanLeaseTestRemediationCRs(ctx context.Context) {
 
 // cleanupLeaseTestRemediation removes the TestRemediation fixture: first any
 // TestRemediation CRs the NHC controller created during the spec, then the objects
-// this run created (pre-existing objects are left in place). CRs and RBAC go first,
-// while the CRDs still exist. Every step is cleanup-safe and mirrors
-// cleanupTestRemediationResources from the NHC suite.
+// this run created (pre-existing objects are left in place), in reverse creation
+// order so the template CR and RBAC go while the CRDs still exist. Every step is
+// cleanup-safe and mirrors cleanupTestRemediationResources from the NHC suite.
 func cleanupLeaseTestRemediation(ctx context.Context, created []leaseFixtureObject) {
 	preCleanLeaseTestRemediationCRs(ctx)
-	for i := range created {
+	for i := len(created) - 1; i >= 0; i-- {
 		By(fmt.Sprintf("Cleanup: deleting %s", created[i].description))
 		if !deleteObjectBestEffortWithTimeout(ctx, created[i].obj, created[i].description,
 			nmoparams.TestRemediationFixtureDeletionTimeout) {

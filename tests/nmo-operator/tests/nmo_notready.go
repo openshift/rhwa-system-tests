@@ -2,14 +2,14 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -77,7 +77,7 @@ var _ = Describe("NMO Maintenance on a NotReady Node",
 			excludedNodes := append([]string{nmoPodNodeName}, bastionNodes...)
 			controlPlaneNode, err := helpers.SelectControlPlaneNode(
 				context.Background(), APIClient, excludedNodes...)
-			if err != nil && !strings.Contains(err.Error(), "no eligible Ready control-plane node") {
+			if err != nil && !errors.Is(err, helpers.ErrNoEligibleControlPlaneNode) {
 				Expect(err).ToNot(HaveOccurred(), "Failed to select a control-plane node")
 			}
 
@@ -85,7 +85,7 @@ var _ = Describe("NMO Maintenance on a NotReady Node",
 				// No eligible candidate is an environment limitation (SNO or a compact
 				// cluster whose control-plane nodes all host the NMO pod or the SSH
 				// bastion), not a product failure: Skip instead of failing red. The
-				// error-message match above keeps every other failure mode red, so a
+				// sentinel-error match above keeps every other failure mode red, so a
 				// wording change in the helper degrades to a failure, not a silent skip.
 				Skip(fmt.Sprintf("no eligible control-plane node excluding %v: %v", excludedNodes, err))
 			}
@@ -221,7 +221,7 @@ func waitForMaintenanceRunning(ctx context.Context, name string) {
 	Eventually(func() (nmov1beta1.MaintenancePhase, error) {
 		current := &nmov1beta1.NodeMaintenance{}
 		getErr := APIClient.Get(ctx, client.ObjectKey{Name: name}, current)
-		if errors.IsNotFound(getErr) {
+		if k8serrors.IsNotFound(getErr) {
 			// The CR we just created is gone -- no point retrying, fail immediately.
 			return "", StopTrying(fmt.Sprintf(
 				"NodeMaintenance %s disappeared while awaiting Running phase", name)).Wrap(getErr)
@@ -250,7 +250,9 @@ func recoverNotReadyNode(nodeName, nmName string) {
 	cleanupCtx := context.Background()
 
 	By(fmt.Sprintf("Cleanup: deleting NodeMaintenance CR %s if it still exists", nmName))
-	deleteNMControlPlaneBestEffort(cleanupCtx, nmName)
+	if !deleteNMControlPlaneBestEffort(cleanupCtx, nmName) {
+		AddReportEntry("notready-nm-cleanup-failed", nmName)
+	}
 
 	By(fmt.Sprintf("Cleanup: starting kubelet on node %s if it is NotReady", nodeName))
 	node := &corev1.Node{}
@@ -268,46 +270,29 @@ func recoverNotReadyNode(nodeName, nmName string) {
 	}
 
 	By(fmt.Sprintf("Cleanup: waiting for node %s to become Ready, uncordoned and untainted", nodeName))
-	waitForControlPlaneRecovery(cleanupCtx, nodeName)
+	if recErr := waitForControlPlaneRecovery(cleanupCtx, nodeName); recErr != nil {
+		AddReportEntry("notready-node-recovery-failed", fmt.Sprintf("node %s: %v", nodeName, recErr))
+	}
 }
 
 // deleteNMControlPlaneBestEffort deletes the NodeMaintenance CR and waits until it is
-// gone, with a control-plane-scale budget. It mirrors deleteNMBestEffort, which
-// hardcodes the worker-scale UncordonTimeout that control-plane teardown can plausibly
-// exceed -- the quorum spec gives control-plane cleanup ControlPlaneMaintenanceTimeout
-// for the same reason. Cleanup-safe: PollUntilContextTimeout with warning logging,
-// never Fail.
-func deleteNMControlPlaneBestEffort(ctx context.Context, name string) {
+// gone, with a control-plane-scale budget: control-plane teardown (finalizer,
+// uncordon) can plausibly exceed the worker-scale budget deleteNMBestEffort uses --
+// the quorum spec gives control-plane cleanup ControlPlaneMaintenanceTimeout for the
+// same reason. Reports whether the deletion was confirmed, so callers can surface an
+// unconfirmed cleanup in the spec report.
+func deleteNMControlPlaneBestEffort(ctx context.Context, name string) bool {
 	nm := &nmov1beta1.NodeMaintenance{ObjectMeta: metav1.ObjectMeta{Name: name}}
 
-	waitErr := wait.PollUntilContextTimeout(
-		ctx, nmoparams.DefaultPollInterval, nmoparams.ControlPlaneMaintenanceTimeout, true,
-		func(ctx context.Context) (bool, error) {
-			if delErr := APIClient.Delete(ctx, nm); delErr != nil && !errors.IsNotFound(delErr) {
-				GinkgoWriter.Printf("WARNING: deleting NodeMaintenance %s failed, retrying: %v\n", name, delErr)
-
-				return false, nil
-			}
-
-			getErr := APIClient.Get(ctx, client.ObjectKey{Name: name}, &nmov1beta1.NodeMaintenance{})
-			if getErr != nil && !errors.IsNotFound(getErr) {
-				GinkgoWriter.Printf("WARNING: checking NodeMaintenance %s after delete failed, retrying: %v\n", name, getErr)
-
-				return false, nil
-			}
-
-			return errors.IsNotFound(getErr), nil
-		})
-	if waitErr != nil {
-		GinkgoWriter.Printf("WARNING: NodeMaintenance %s not confirmed deleted within timeout: %v\n", name, waitErr)
-	}
+	return deleteObjectBestEffortWithTimeout(
+		ctx, nm, "NodeMaintenance "+name, nmoparams.ControlPlaneMaintenanceTimeout)
 }
 
 // waitForControlPlaneRecovery waits until the node is Ready, uncordoned and free of
 // both maintenance taints. It mirrors waitForNodeRecoveryBestEffort but with a
 // control-plane-scale budget, and also checks the node.kubernetes.io/unschedulable
 // taint that the shared helper omits. Cleanup-safe: warning logging, never Fail.
-func waitForControlPlaneRecovery(ctx context.Context, nodeName string) {
+func waitForControlPlaneRecovery(ctx context.Context, nodeName string) error {
 	waitErr := wait.PollUntilContextTimeout(
 		ctx, nmoparams.DefaultPollInterval, nmoparams.ControlPlaneMaintenanceTimeout, true,
 		func(ctx context.Context) (bool, error) {
@@ -326,4 +311,6 @@ func waitForControlPlaneRecovery(ctx context.Context, nodeName string) {
 		GinkgoWriter.Printf("WARNING: node %s did not fully recover (Ready, uncordoned, untainted) within %s: %v\n",
 			nodeName, nmoparams.ControlPlaneMaintenanceTimeout, waitErr)
 	}
+
+	return waitErr
 }

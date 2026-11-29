@@ -19,9 +19,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	nmov1beta1 "github.com/medik8s/node-maintenance-operator/api/v1beta1"
+	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/pod"
 
 	"github.com/medik8s/system-tests/tests/internal/helpers"
 	. "github.com/medik8s/system-tests/tests/internal/medik8sinittools"
+	"github.com/medik8s/system-tests/tests/internal/medik8sparams"
 	"github.com/medik8s/system-tests/tests/nmo-operator/internal/nmoparams"
 )
 
@@ -160,15 +162,28 @@ func newNodeMaintenanceWithReason(name, nodeName, reason string) *nmov1beta1.Nod
 // phase, re-fetching the CR each poll and failing fast on unexpected errors.
 func waitForMaintenanceSucceeded(ctx context.Context, name string) {
 	GinkgoHelper()
+	waitForMaintenanceSucceededWithTimeout(ctx, name, nmoparams.MaintenanceTimeout)
+}
+
+// waitForMaintenanceSucceededWithTimeout is waitForMaintenanceSucceeded with an explicit
+// budget, for targets whose drain can outlast the worker-scale MaintenanceTimeout: a
+// control-plane drain gets the control-plane maintenance budget.
+func waitForMaintenanceSucceededWithTimeout(ctx context.Context, name string, timeout time.Duration) {
+	GinkgoHelper()
 
 	Eventually(func() (nmov1beta1.MaintenancePhase, error) {
 		current := &nmov1beta1.NodeMaintenance{}
 		if err := APIClient.Get(ctx, client.ObjectKey{Name: name}, current); err != nil {
+			if errors.IsNotFound(err) {
+				return "", StopTrying(fmt.Sprintf("NodeMaintenance %s is gone", name)).Wrap(
+					fmt.Errorf("getting NodeMaintenance %s: %w", name, err))
+			}
+
 			return "", fmt.Errorf("getting NodeMaintenance %s: %w", name, err)
 		}
 
 		return current.Status.Phase, nil
-	}, nmoparams.MaintenanceTimeout, nmoparams.DefaultPollInterval).Should(Equal(nmov1beta1.MaintenanceSucceeded),
+	}, timeout, nmoparams.DefaultPollInterval).Should(Equal(nmov1beta1.MaintenanceSucceeded),
 		"NodeMaintenance %s did not reach Succeeded phase", name)
 }
 
@@ -179,8 +194,15 @@ func waitForMaintenanceSucceeded(ctx context.Context, name string) {
 // selectSchedulableWorker deterministically pick a different node for a name-collision test.
 func assertMaintenanceSucceeded(ctx context.Context, name, nodeName string) {
 	GinkgoHelper()
-	waitForMaintenanceSucceeded(ctx, name)
-	assertNodeCordonAndTaint(nodeName, true, nmoparams.MaintenanceTimeout)
+	assertMaintenanceSucceededWithTimeout(ctx, name, nodeName, nmoparams.MaintenanceTimeout)
+}
+
+// assertMaintenanceSucceededWithTimeout is assertMaintenanceSucceeded with an explicit
+// budget, for targets whose drain can outlast the worker-scale MaintenanceTimeout.
+func assertMaintenanceSucceededWithTimeout(ctx context.Context, name, nodeName string, timeout time.Duration) {
+	GinkgoHelper()
+	waitForMaintenanceSucceededWithTimeout(ctx, name, timeout)
+	assertNodeCordonAndTaint(nodeName, true, timeout)
 	assertDrainCompleted(ctx, name)
 }
 
@@ -291,4 +313,37 @@ func cleanupCollisionNMs(ctx context.Context, nodeName string, names ...string) 
 	if nodeName != "" {
 		waitForNodeRecoveryBestEffort(ctx, nodeName)
 	}
+}
+
+// controllerPodNode returns the name of a running controller pod of the given
+// deployment and the node hosting it. Pods are identified by deployment ownership
+// (ReplicaSet name prefix), not by labels: the RHWA operators do not share a common
+// pod label scheme -- NMO carries control-plane=controller-manager while NHC uses
+// app.kubernetes.io/name -- so a label selector would silently miss operators
+// whose labels differ.
+func controllerPodNode(deploymentName string) (string, string) {
+	GinkgoHelper()
+
+	var selected *pod.Builder
+
+	Eventually(func() error {
+		allPods, listErr := pod.List(APIClient, medik8sparams.OperatorNs, metav1.ListOptions{})
+		if listErr != nil {
+			return listErr
+		}
+
+		running := helpers.FilterRunningPods(
+			helpers.FilterPodsByDeployment(allPods, deploymentName))
+		if len(running) == 0 {
+			return fmt.Errorf("no running controller pod found for deployment %s in %s",
+				deploymentName, medik8sparams.OperatorNs)
+		}
+
+		selected = running[0]
+
+		return nil
+	}, medik8sparams.DefaultTimeout, nmoparams.DefaultPollInterval).Should(Succeed(),
+		"A running controller pod for deployment %s should be found", deploymentName)
+
+	return selected.Object.Name, selected.Object.Spec.NodeName
 }

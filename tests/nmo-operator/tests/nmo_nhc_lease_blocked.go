@@ -99,14 +99,23 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 			By("Checking enough eligible worker nodes are available")
 			requireLeaseEligibleWorkers(ctx)
 
+			By("Snapshotting pre-existing NodeHealthCheck CRs")
+			preservedNHCs := listAllNHCs(ctx)
+
+			// Registered before the deletion: a failure part-way through the
+			// deletion must still restore what was removed.
+			DeferCleanup(func() {
+				restorePreservedNHCs(preservedNHCs)
+			})
+
 			By("Deleting every NodeHealthCheck CR so no other NHC competes for the node lease")
-			deleteAllNHCs(ctx, listAllNHCs(ctx))
+			deleteAllNHCs(ctx, preservedNHCs)
 
 			By("Creating the TestRemediation fixture the NHC CR will point at")
 			// Registered before the setup call: a failure part-way through the fixture
 			// must still tear down whatever was created.
 			DeferCleanup(func() { cleanupLeaseTestRemediation(ctx, leaseFixtures) })
-			leaseFixtures = setupLeaseTestRemediation(ctx)
+			setupLeaseTestRemediation(ctx, &leaseFixtures)
 
 			By("Removing leftover TestRemediation CRs from a previous interrupted run")
 			preCleanLeaseTestRemediationCRs(ctx)
@@ -129,7 +138,7 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 				// Registered before anything disruptive: a failure in any later step
 				// must still delete the CRs and recover the node.
 				DeferCleanup(func() {
-					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, kubeletStopped)
+					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, kubeletStopped, false)
 				})
 
 				// The kubelet stop is the first disruptive action of the scenario below;
@@ -149,7 +158,7 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 // follows starts from a state where NHC demonstrably holds the lease.
 func verifyNHCRemediatesAndHoldsLease(ctx context.Context, nodeName string, timeline map[string]string) {
 	GinkgoHelper()
-	createLeaseNHC(ctx)
+	createLeaseNHC(ctx, nmoparams.NHCLeaseWorkerSelectorKey)
 
 	By(fmt.Sprintf("Stopping kubelet on node %s via SSH", nodeName))
 	Expect(helpers.StopKubeletSSH(ctx, APIClient, nodeName, nmoparams.SSHTimeout)).To(Succeed(),
@@ -395,25 +404,28 @@ func isNHCCRDInstalled(ctx context.Context) bool {
 	return false
 }
 
-// createLeaseNHC creates the test's NodeHealthCheck CR and waits until it is Enabled,
-// proving NHC observes the workers as healthy before the disruption starts.
-func createLeaseNHC(ctx context.Context) {
+// createLeaseNHC creates the test's NodeHealthCheck CR selecting on the given node
+// role label key and waits until it is Enabled, proving NHC observes the selected
+// nodes as healthy before the disruption starts.
+func createLeaseNHC(ctx context.Context, selectorKey string) {
 	GinkgoHelper()
-	By(fmt.Sprintf("Creating NodeHealthCheck CR %s pointing at the TestRemediation template",
-		nmoparams.NHCLeaseCRName))
-	Expect(APIClient.Create(ctx, buildLeaseNHC(nmoparams.NHCLeaseCRName))).To(Succeed(),
+	By(fmt.Sprintf("Creating NodeHealthCheck CR %s selecting on %s and pointing at the TestRemediation template",
+		nmoparams.NHCLeaseCRName, selectorKey))
+	Expect(APIClient.Create(ctx, buildLeaseNHC(nmoparams.NHCLeaseCRName, selectorKey))).To(Succeed(),
 		"Failed to create NodeHealthCheck CR %s", nmoparams.NHCLeaseCRName)
 
 	By("Waiting for NHC to become Enabled before the disruption")
 	waitForNHCPhaseValue(ctx, nmoparams.NHCLeaseCRName, nmoparams.NHCPhaseEnabled, nmoparams.NHCEnabledTimeout)
 }
 
-// buildLeaseNHC builds the NodeHealthCheck CR for the lease interop test: worker
-// selector, minHealthy 30%, 30s unhealthy conditions and the TestRemediation dummy
-// template. It mirrors the Python reference's nhc-node-lease-test CR (node-health-
-// checks.yaml with the remediationTemplate overridden to the test fixture) and the
-// NHC suite's buildNHCWithTestRemediation.
-func buildLeaseNHC(name string) *unstructured.Unstructured {
+// buildLeaseNHC builds the NodeHealthCheck CR for the lease interop test: a selector
+// on the given node role label key, minHealthy 30%, 30s unhealthy conditions and the
+// TestRemediation dummy template. It mirrors the Python reference's
+// nhc-node-lease-test CR (node-health-checks.yaml with the remediationTemplate
+// overridden to the test fixture) and the NHC suite's buildNHCWithTestRemediation;
+// the control-plane variant passes the master role key, matching the Python
+// reference's selector override for test_nmo_node_lease_on_cp.
+func buildLeaseNHC(name, selectorKey string) *unstructured.Unstructured {
 	nhc := &unstructured.Unstructured{}
 	nhc.SetGroupVersionKind(nhcGVK)
 	nhc.SetName(name)
@@ -427,7 +439,7 @@ func buildLeaseNHC(name string) *unstructured.Unstructured {
 		"selector": map[string]interface{}{
 			"matchExpressions": []interface{}{
 				map[string]interface{}{
-					"key": "node-role.kubernetes.io/worker", "operator": "Exists",
+					"key": selectorKey, "operator": "Exists",
 				},
 			},
 		},
