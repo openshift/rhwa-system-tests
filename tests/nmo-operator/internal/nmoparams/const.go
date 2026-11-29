@@ -261,10 +261,6 @@ const (
 	// node: before maintenance starts (baseline) and after maintenance ends (return).
 	SNRAgentPodTimeout = 5 * time.Minute
 
-	// NHCLeaseInteropReason is the spec.reason set on the NodeMaintenance CR created by
-	// the NMO+NHC lease interop test (OCP-65651).
-	NHCLeaseInteropReason = "system-tests NHC lease interop validation (RHWA-1255)"
-
 	// NHCGroup is the API group of NodeHealthCheck CRs, for unstructured access from
 	// this suite: the NMO suite has no typed NHC API and the NHC suite's helpers are
 	// package-private there. Mirrors nhcparams (tests/nhc-operator/internal/
@@ -298,6 +294,16 @@ const (
 	// NHC would refuse to remediate for lack of healthy nodes and the remediation half
 	// of the specs could never pass.
 	NHCLeaseMinWorkers = 2
+
+	// NHCLeaseWorkerSelectorKey is the node-role label the lease interop NHC CR
+	// selects on in the worker variants (Python reference key).
+	NHCLeaseWorkerSelectorKey = "node-role.kubernetes.io/worker"
+
+	// NHCLeaseControlPlaneSelectorKey is the node-role label the lease interop NHC CR
+	// selects on in the control-plane variants (Python reference key). The
+	// control-plane variant's node selection filters candidates by the same label, so
+	// a selected node is always one the NHC CR observes.
+	NHCLeaseControlPlaneSelectorKey = "node-role.kubernetes.io/master"
 
 	// NHCPhaseEnabled is the NodeHealthCheck status.phase value meaning no ongoing remediation.
 	NHCPhaseEnabled = "Enabled"
@@ -372,6 +378,12 @@ const (
 	// the lease interop test whose maintenance is blocked by the NHC-held lease
 	// (OCP-65652).
 	NHCLeaseBlockedReason = "system-tests NMO maintenance blocked by NHC lease (RHWA-1255)"
+
+	// NHCLeaseCPBlockedReason is the control-plane variant's spec.reason set on the
+	// NodeMaintenance CR whose maintenance is blocked by the NHC-held lease
+	// (OCP-66800). Each scenario records its own reason (see
+	// newNodeMaintenanceWithReason).
+	NHCLeaseCPBlockedReason = "system-tests NMO maintenance blocked by NHC lease on control-plane (RHWA-1255)"
 
 	// NHCLeaseBlockedErrorPrefix is the prefix of the status.lastError NMO writes on a
 	// NodeMaintenance that cannot take the node lease because a different owner holds

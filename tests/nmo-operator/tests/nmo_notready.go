@@ -254,19 +254,7 @@ func recoverNotReadyNode(nodeName, nmName string) {
 	deleteNMControlPlaneBestEffort(cleanupCtx, nmName)
 
 	By(fmt.Sprintf("Cleanup: starting kubelet on node %s if it is NotReady", nodeName))
-	node := &corev1.Node{}
-	getErr := APIClient.Get(cleanupCtx, client.ObjectKey{Name: nodeName}, node)
-	if getErr != nil || !helpers.IsNodeReady(node) {
-		// On a read failure the node state is unknown, so attempt the restart anyway:
-		// starting an already-running kubelet is a no-op, a missed restart is not.
-		if sshErr := helpers.StartKubeletSSHWithRetry(
-			cleanupCtx, APIClient, nodeName, nmoparams.RebootTimeout, GinkgoWriter.Printf,
-		); sshErr != nil {
-			GinkgoWriter.Printf("WARNING: failed to restart kubelet on %s: %v\n", nodeName, sshErr)
-			AddReportEntry("notready-kubelet-restart-failed",
-				fmt.Sprintf("node %s: %v", nodeName, sshErr))
-		}
-	}
+	restartKubeletIfNotReadyBestEffort(cleanupCtx, nodeName, "notready-kubelet-restart-failed")
 
 	By(fmt.Sprintf("Cleanup: waiting for node %s to become Ready, uncordoned and untainted", nodeName))
 	waitForControlPlaneRecovery(cleanupCtx, nodeName)
