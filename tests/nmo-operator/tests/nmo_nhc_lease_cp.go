@@ -2,7 +2,6 @@ package tests
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -72,7 +71,8 @@ var _ = Describe("NMO+NHC Node Lease Interop on Control-Plane",
 
 			By("Checking SSH access is available for kubelet stop/start")
 			if !isSSHAvailable() {
-				Skip("SSH not available -- the NHC lease interop test needs SSH to stop and restart kubelet on the control-plane node")
+				Skip("SSH not available -- the NHC lease interop test needs SSH to stop and " +
+					"restart kubelet on the control-plane node")
 			}
 
 			By("Registering NMO API scheme")
@@ -219,7 +219,8 @@ func requireLeaseEligibleControlPlane(ctx context.Context) {
 
 	if pdb.Status.DisruptionsAllowed != nmoparams.ExpectedQuorumDisruptions {
 		Skip(fmt.Sprintf(
-			"The control-plane lease interop test requires an etcd PDB that tolerates exactly %d disruption, found DisruptionsAllowed=%d",
+			"The control-plane lease interop test requires an etcd PDB that tolerates exactly %d "+
+				"disruption, found DisruptionsAllowed=%d",
 			nmoparams.ExpectedQuorumDisruptions, pdb.Status.DisruptionsAllowed))
 	}
 
@@ -289,9 +290,9 @@ func selectLeaseTargetMaster(ctx context.Context) string {
 	}
 
 	// The poll deadline can expire while a call is in flight, in which case the
-	// call surfaces the deadline as its own error: both spellings mean the
-	// budget ran out, not that the API is broken.
-	if errors.Is(waitErr, wait.ErrWaitTimeout) || errors.Is(waitErr, context.DeadlineExceeded) {
+	// call surfaces the deadline as its own error: Interrupted covers both
+	// spellings, and either means the budget ran out, not that the API broke.
+	if wait.Interrupted(waitErr) {
 		Skip(fmt.Sprintf(
 			"The control-plane lease interop test requires at least %d Ready, schedulable "+
 				"control-plane nodes carrying the %s label, excluding %v (the NMO and NHC "+
