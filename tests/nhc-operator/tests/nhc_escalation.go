@@ -133,7 +133,8 @@ var _ = Describe("NHC Escalation -- Functional E2E",
 			previousTarget := targetWorkerName
 			targetNode, nodeErr := helpers.SelectWorkerNode(ctx, APIClient, previousTarget)
 			if nodeErr != nil {
-				// Only one Ready worker may remain (e.g. previous target still recovering).
+				// No other non-bastion worker is Ready (e.g. previous target still
+				// recovering, or the only alternative hosts the SSH bastion).
 				targetNode, nodeErr = helpers.SelectWorkerNode(ctx, APIClient)
 			}
 			Expect(nodeErr).ToNot(HaveOccurred(), "Failed to select worker node")
