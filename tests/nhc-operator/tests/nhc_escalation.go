@@ -130,18 +130,11 @@ var _ = Describe("NHC Escalation -- Functional E2E",
 
 			By("Selecting a Ready worker, preferring one distinct from the previous escalation target")
 
-			// SelectWorkerNode falls back to bastion hosts when the only remaining
-			// candidate after excludeNodes is the bastion node. With two workers that
-			// would remediate the bastion and break SSH for the suite, so bastion
-			// nodes are excluded here too. If no other worker is eligible, fall back
-			// to SelectWorkerNode without the previous-target exclude (still prefers
-			// non-bastion, and may reuse the previous worker).
 			previousTarget := targetWorkerName
-			bastionNodes, bastionErr := helpers.SSHBastionNodes(ctx, APIClient)
-			Expect(bastionErr).ToNot(HaveOccurred(), "Failed to list SSH bastion nodes")
-			exclude := append([]string{previousTarget}, bastionNodes...)
-			targetNode, nodeErr := helpers.SelectWorkerNode(ctx, APIClient, exclude...)
+			targetNode, nodeErr := helpers.SelectWorkerNode(ctx, APIClient, previousTarget)
 			if nodeErr != nil {
+				// No other non-bastion worker is Ready (e.g. previous target still
+				// recovering, or the only alternative hosts the SSH bastion).
 				targetNode, nodeErr = helpers.SelectWorkerNode(ctx, APIClient)
 			}
 			Expect(nodeErr).ToNot(HaveOccurred(), "Failed to select worker node")

@@ -85,8 +85,9 @@ func SSHBastionNodes(ctx context.Context, k8sClient client.Client) ([]string, er
 }
 
 // SelectWorkerNode returns a random Ready, schedulable worker node that is not
-// in the excludeNodes list. Nodes hosting the in-cluster SSH bastion are also
-// avoided when another eligible worker exists.
+// in the excludeNodes list and does not host the in-cluster SSH bastion.
+// Bastion hosts are never returned: stopping kubelet on that node removes the
+// bastion from its Service and breaks SSH to every node, including recovery.
 func SelectWorkerNode(ctx context.Context, k8sClient client.Client, excludeNodes ...string) (*corev1.Node, error) {
 	nodeList := &corev1.NodeList{}
 
@@ -99,13 +100,10 @@ func SelectWorkerNode(ctx context.Context, k8sClient client.Client, excludeNodes
 		return nil, err
 	}
 
-	node := pickRandomReadyNode(nodeList.Items, append(append([]string{}, excludeNodes...), bastionNodes...)...)
+	excluded := append(append([]string{}, excludeNodes...), bastionNodes...)
+	node := pickRandomReadyNode(nodeList.Items, excluded...)
 	if node == nil {
-		node = pickRandomReadyNode(nodeList.Items, excludeNodes...)
-	}
-
-	if node == nil {
-		return nil, fmt.Errorf("no eligible Ready worker node found (excluded: %v)", excludeNodes)
+		return nil, fmt.Errorf("no eligible Ready worker node found (excluded: %v)", excluded)
 	}
 
 	return node, nil

@@ -54,17 +54,13 @@ func TestSelectWorkerNodeAvoidsSSHBastionNode(t *testing.T) {
 	}
 }
 
-func TestSelectWorkerNodeFallsBackToBastionNodeWhenOnlyChoice(t *testing.T) {
+func TestSelectWorkerNodeErrorsWhenOnlyBastionRemains(t *testing.T) {
 	k8sClient := fake.NewClientBuilder().WithObjects(
 		readyWorker("worker-a"), readyWorker("worker-b"), bastionPod("worker-a"),
 	).Build()
-	node, err := SelectWorkerNode(context.Background(), k8sClient, "worker-b")
-	if err != nil {
-		t.Fatalf("SelectWorkerNode: %v", err)
-	}
-
-	if node.Name != "worker-a" {
-		t.Fatalf("expected fallback to bastion node worker-a, got %s", node.Name)
+	_, err := SelectWorkerNode(context.Background(), k8sClient, "worker-b")
+	if err == nil {
+		t.Fatal("expected error when the only remaining Ready worker hosts the SSH bastion")
 	}
 }
 
