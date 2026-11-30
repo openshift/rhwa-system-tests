@@ -53,6 +53,7 @@ var _ = Describe("NMO Maintenance on a NotReady Node",
 		)
 
 		BeforeAll(func() {
+			Skip("RHWA-2216: temporarily skipped -- SSH fails with 'No user exists for uid'")
 			By("Checking SSH access is available for kubelet stop/start")
 
 			if !isSSHAvailable() {
