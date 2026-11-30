@@ -96,6 +96,9 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 			Expect(nhcDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
 				"NHC deployment is not Ready")
 
+			By("Checking enough eligible worker nodes are available")
+			requireLeaseEligibleWorkers(ctx)
+
 			By("Deleting every NodeHealthCheck CR so no other NHC competes for the node lease")
 			deleteAllNHCs(ctx, listAllNHCs(ctx))
 
