@@ -254,6 +254,9 @@ var _ = Describe("NHC Negative -- Validation and Webhook",
 						Skip("SelfNodeRemediation CRD not found -- OCP-71184 Part 1 requires SNRT")
 					}
 
+					By("Waiting for the default SNR remediation template")
+					verifyDefaultSNRTemplateReady(ctx)
+
 					By("Part 1: Namespaced template (SNRT) without namespace in remediationTemplate")
 
 					By("Creating NHC with SNRT but no namespace in remediationTemplate ref")

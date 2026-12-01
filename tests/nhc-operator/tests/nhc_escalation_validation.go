@@ -171,9 +171,8 @@ var _ = Describe("NHC Escalation -- Validation and Webhook",
 
 					By("Creating two same-Kind TestRemediationTemplates that support multiple templates")
 
-					tmpl1, tmpl2 := setupMultipleTemplateSupport(ctx)
-
 					DeferCleanup(func() { cleanupMultipleTemplateSupport(ctx) })
+					tmpl1, tmpl2 := setupMultipleTemplateSupport(ctx)
 
 					By("Creating NHC with two same-Kind templates carrying the multiple-templates annotation")
 

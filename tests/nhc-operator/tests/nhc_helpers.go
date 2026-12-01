@@ -27,6 +27,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -73,6 +75,21 @@ func buildSNRT(name string) *unstructured.Unstructured {
 	}
 
 	return snrt
+}
+
+// verifyDefaultSNRTemplateReady waits for the SNR controller to create the template used by NHC tests.
+func verifyDefaultSNRTemplateReady(ctx context.Context) {
+	GinkgoHelper()
+	Eventually(func() error {
+		template := &unstructured.Unstructured{}
+		template.SetGroupVersionKind(snrtGVK)
+
+		return APIClient.Get(ctx, client.ObjectKey{
+			Name: nhcparams.SNRTemplateName, Namespace: medik8sparams.OperatorNs,
+		}, template)
+	}, nhcparams.TemplateAccessTimeout, nhcparams.DefaultPollInterval).Should(Succeed(),
+		"SNR template %s/%s must exist before NHC is created",
+		medik8sparams.OperatorNs, nhcparams.SNRTemplateName)
 }
 
 // cleanupSNRT safely deletes a SelfNodeRemediationTemplate CR by name.
@@ -1141,6 +1158,29 @@ func setupMultipleTemplateSupport(ctx context.Context) (string, string) {
 	if err := APIClient.Create(ctx, clusterRoleBinding); err != nil && !k8serrors.IsAlreadyExists(err) {
 		Fail(fmt.Sprintf("Failed to create MultiTemplate ClusterRoleBinding: %v", err))
 	}
+
+	By("Waiting for the NHC ServiceAccount to list both annotated templates")
+	controllerConfig := rest.CopyConfig(APIClient.Config)
+	controllerConfig.Impersonate = rest.ImpersonationConfig{
+		UserName: fmt.Sprintf("system:serviceaccount:%s:%s",
+			medik8sparams.OperatorNs, nhcparams.NHCControllerServiceAccount),
+	}
+	controllerClient, err := dynamic.NewForConfig(controllerConfig)
+	Expect(err).ToNot(HaveOccurred(), "Failed to create the NHC ServiceAccount client")
+	Eventually(func(assertions Gomega) {
+		templates, listErr := controllerClient.Resource(schema.GroupVersionResource{
+			Group: nhcparams.TestRemediationGroup, Version: nhcparams.TestRemediationVersion,
+			Resource: "multitemplateremediationtemplates",
+		}).List(ctx, metav1.ListOptions{})
+		assertions.Expect(listErr).ToNot(HaveOccurred(), "NHC must be able to list the test templates")
+		assertions.Expect(templates.Items).To(HaveLen(2))
+		for _, template := range templates.Items {
+			assertions.Expect(template.GetAnnotations()).To(HaveKeyWithValue(
+				nhcparams.MultipleTemplatesSupportAnnotation, "true"),
+				"Template %q must advertise multiple-template support", template.GetName())
+		}
+	}).WithTimeout(nhcparams.TemplateAccessTimeout).
+		WithPolling(nhcparams.DefaultPollInterval).Should(Succeed())
 
 	return nhcparams.MultiTemplateName1, nhcparams.MultiTemplateName2
 }

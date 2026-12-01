@@ -250,7 +250,8 @@ namespace field. Part 1: namespaced SNRT without namespace -- NHC goes
 Disabled; add namespace via patch -- NHC goes Enabled; remove namespace
 -- NHC returns to Disabled. Part 2: cluster-scoped TestRemediation
 template without namespace -- NHC is Enabled (namespace not needed for
-cluster-scoped CRDs).
+cluster-scoped CRDs). Waits for SNR's default template before testing namespace
+changes so template creation is a checked prerequisite.
 
 - **Operators**: NHC v0.12.0+, SNR (Part 1)
 - **Cluster**: Any topology
@@ -373,8 +374,9 @@ remediator.
 ### 14. NHC Selector Editing ([OCP-56938](https://polarion.engineering.redhat.com/polarion/#/project/OSE/workitem?id=OCP-56938))
 
 Edits the NHC selector to a non-existent key and verifies observed nodes
-drops to 0 without crashing the NHC controller. Also verifies webhook
-rejects invalid selector operator values and empty selectors.
+drops to 0 without crashing the NHC controller. Waits for SNR's default template
+before creating the NHC. Also verifies webhook rejects invalid selector operator
+values and empty selectors.
 
 - **Operators**: NHC v0.12.0+, SNR
 - **Cluster**: Multi-node (2+ workers)
@@ -517,11 +519,13 @@ the duplicate for remediators that do not support this feature.
 
 ### 25. Multiple Same-Kind Templates Accepted ([OCP-74932](https://polarion.engineering.redhat.com/polarion/#/project/OSE/workitem?id=OCP-74932))
 
-Companion to the negative case above: creates two `TestRemediationTemplate` CRs
-of the same Kind that both carry the `multiple-templates-support` annotation, then
-creates an NHC CR with escalating remediations referencing both. Verifies the
-webhook accepts multiple templates of the same Kind when every template of that
-Kind supports the feature.
+Companion to the negative case above: creates two `MultiTemplateRemediationTemplate`
+CRs that carry the `multiple-templates-support` annotation and grants the NHC
+ServiceAccount access to them. Waits until that ServiceAccount can list both
+annotated templates before creating an NHC CR with escalating remediations
+referencing both. Verifies the webhook accepts multiple templates of the same
+Kind when every template of that Kind supports the feature. Fixture cleanup is
+registered before setup so it also runs if template access never becomes ready.
 
 - **Operators**: NHC v0.12.0+
 - **Cluster**: Any (no node disruption)
