@@ -10,6 +10,14 @@ deployment, security posture, and node health management.
 - NHC installed in `openshift-workload-availability` namespace
 - Minimum tested version: NHC v0.12.0 (RHWA 4.22 GA baseline)
 
+On a WAO-managed cluster the suite enables the NHC and SNR operands itself
+before the first spec (see `tests/precondition.go`): most specs reference a
+`SelfNodeRemediationTemplate`, and WAO installs every operand CRD regardless
+of enablement, so a template CRD alone does not mean SNR is running. On a
+pre-WAO cluster, where the `WorkloadAvailabilityConfig` singleton does not
+exist, the suite assumes the operators were installed individually and changes
+nothing.
+
 ## Running
 
 ```bash
