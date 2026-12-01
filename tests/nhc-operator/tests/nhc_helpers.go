@@ -76,6 +76,21 @@ func buildSNRT(name string) *unstructured.Unstructured {
 	return snrt
 }
 
+// verifyDefaultSNRTemplateReady waits for the SNR controller to create the template used by NHC tests.
+func verifyDefaultSNRTemplateReady(ctx context.Context) {
+	GinkgoHelper()
+	Eventually(func() error {
+		template := &unstructured.Unstructured{}
+		template.SetGroupVersionKind(snrtGVK)
+
+		return APIClient.Get(ctx, client.ObjectKey{
+			Name: nhcparams.SNRTemplateName, Namespace: medik8sparams.OperatorNs,
+		}, template)
+	}, nhcparams.DefaultSNRTemplateTimeout, nhcparams.DefaultPollInterval).Should(Succeed(),
+		"SNR template %s/%s must exist before NHC is created",
+		medik8sparams.OperatorNs, nhcparams.SNRTemplateName)
+}
+
 // cleanupSNRT safely deletes a SelfNodeRemediationTemplate CR by name.
 func cleanupSNRT(ctx context.Context, name string) {
 	gone := helpers.DeleteRemediationCR(

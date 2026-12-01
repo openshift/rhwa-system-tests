@@ -560,6 +560,9 @@ var _ = Describe("NHC Functional -- Selector and CR Management",
 			Expect(err).ToNot(HaveOccurred())
 			Expect(nhcDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
 				"NHC deployment is not Ready")
+
+			By("Waiting for the default SNR remediation template")
+			verifyDefaultSNRTemplateReady(ctx)
 		})
 
 		AfterEach(func() {

@@ -63,6 +63,9 @@ var _ = Describe("NHC Negative -- Validation and Webhook",
 			for _, name := range allNegativeTestNames {
 				cleanupNHCCR(ctx, name)
 			}
+
+			By("Waiting for the default SNR remediation template")
+			verifyDefaultSNRTemplateReady(ctx)
 		})
 
 		AfterEach(func() {

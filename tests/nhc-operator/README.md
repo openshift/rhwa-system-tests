@@ -158,7 +158,8 @@ namespace field. Part 1: namespaced SNRT without namespace -- NHC goes
 Disabled; add namespace via patch -- NHC goes Enabled; remove namespace
 -- NHC returns to Disabled. Part 2: cluster-scoped TestRemediation
 template without namespace -- NHC is Enabled (namespace not needed for
-cluster-scoped CRDs).
+cluster-scoped CRDs). Waits for SNR's default template before testing namespace
+changes so template creation is a checked prerequisite.
 
 - **Operators**: NHC v0.12.0+, SNR (Part 1)
 - **Cluster**: Any topology
@@ -281,8 +282,9 @@ remediator.
 ### 14. NHC Selector Editing ([OCP-56938](https://polarion.engineering.redhat.com/polarion/#/project/OSE/workitem?id=OCP-56938))
 
 Edits the NHC selector to a non-existent key and verifies observed nodes
-drops to 0 without crashing the NHC controller. Also verifies webhook
-rejects invalid selector operator values and empty selectors.
+drops to 0 without crashing the NHC controller. Waits for SNR's default template
+before creating the NHC. Also verifies webhook rejects invalid selector operator
+values and empty selectors.
 
 - **Operators**: NHC v0.12.0+, SNR
 - **Cluster**: Multi-node (2+ workers)
