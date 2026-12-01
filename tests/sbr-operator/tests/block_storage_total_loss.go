@@ -99,6 +99,7 @@ var _ = Describe(
 				labels.DisruptionDestructive,
 				labels.PlatformAny,
 				labels.FrequencyNightly,
+				labels.StabilityCandidate,
 			), func() {
 				By("Recording the victim node's boot-id before the storage loss")
 
