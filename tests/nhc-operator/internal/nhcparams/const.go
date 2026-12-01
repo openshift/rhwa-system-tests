@@ -16,6 +16,8 @@ const (
 	Label = "nhc"
 	// DefaultPollInterval is the polling interval used with Eventually/Consistently calls.
 	DefaultPollInterval = 5 * time.Second
+	// TemplateAccessTimeout bounds discovery and RBAC propagation for test templates.
+	TemplateAccessTimeout = time.Minute
 
 	// DestructivePollInterval is a longer polling interval for destructive tests
 	// where rapid polling adds API load without benefit (e.g. waiting for node reboot).

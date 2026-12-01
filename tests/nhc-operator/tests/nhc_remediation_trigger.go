@@ -570,6 +570,9 @@ var _ = Describe("NHC Functional -- Selector and CR Management",
 			reportxml.ID("56938"),
 			Label(labels.TierAcceptance, labels.PlatformAny, labels.ComponentRemediation),
 			func() {
+				By("Waiting for the default SNR remediation template")
+				verifyDefaultSNRTemplateReady(ctx)
+
 				By("Creating NHC CR for workers")
 
 				nhcCR := buildNHCForWorkers(nhcparams.NHCTestName)
