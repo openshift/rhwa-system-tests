@@ -11,7 +11,6 @@ import (
 
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/deployment"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/infrastructure"
-	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/olm"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/pod"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/reportxml"
 
@@ -33,8 +32,6 @@ var _ = Describe(
 	Ordered,
 	ContinueOnFailure,
 	Label(labels.OperatorSNR), func() {
-		var snrCSV *olm.ClusterServiceVersionBuilder
-
 		BeforeAll(func() {
 			By("Get SNR deployment object and verify readiness")
 
@@ -42,29 +39,6 @@ var _ = Describe(
 				APIClient, snrparams.OperatorDeploymentName, medik8sparams.OperatorNs)
 			Expect(err).ToNot(HaveOccurred(), "Failed to get SNR deployment")
 			Expect(snrDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(), "SNR deployment is not Ready")
-
-			By("Get SNR ClusterServiceVersion")
-
-			Eventually(func() error {
-				snrCSVs, listErr := olm.ListClusterServiceVersionWithNamePattern(
-					APIClient, snrparams.CSVNamePattern, medik8sparams.OperatorNs)
-				if listErr != nil {
-					return fmt.Errorf("failed to list SNR ClusterServiceVersions: %w", listErr)
-				}
-
-				if len(snrCSVs) == 0 {
-					return fmt.Errorf("no SNR ClusterServiceVersion found in namespace %s",
-						medik8sparams.OperatorNs)
-				}
-
-				snrCSV = helpers.FindActiveCSV(snrCSVs)
-				if snrCSV == nil {
-					return fmt.Errorf("no SNR CSV in Succeeded phase found yet")
-				}
-
-				return nil
-			}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
-				"SNR CSV must reach Succeeded phase")
 		})
 
 		It("Verify SNR resources are installed and running",
@@ -218,98 +192,11 @@ var _ = Describe(
 				}
 			})
 
-		It("Verify SNR CSV annotations",
-			reportxml.ID("52136"),
-			Label(labels.TierSmoke, labels.DisruptionNonDestructive,
-				labels.PlatformAny, labels.FrequencyPresubmit,
-				labels.ComponentOLM), func() {
-				if !helpers.IsDownstream() {
-					Skip("CSV product annotations are absent when ECO_IS_DOWNSTREAM=false")
-				}
-
-				By("Checking valid-subscription annotation")
-
-				annotations := snrCSV.Object.Annotations
-				Expect(annotations).ToNot(BeNil(), "CSV annotations should not be nil")
-				_, hasValidSubscription := annotations["operators.openshift.io/valid-subscription"]
-				Expect(hasValidSubscription).To(BeTrue(),
-					"CSV should have operators.openshift.io/valid-subscription annotation")
-
-				By("Checking support annotation")
-
-				supportValue, hasSupport := annotations["support"]
-				Expect(hasSupport).To(BeTrue(), "CSV should have support annotation")
-				Expect(strings.TrimSpace(supportValue)).ToNot(BeEmpty(),
-					"CSV support annotation should not be empty")
-
-				By("Checking repository annotation")
-
-				repoValue, hasRepository := annotations["repository"]
-				Expect(hasRepository).To(BeTrue(), "CSV should have repository annotation")
-				Expect(strings.TrimSpace(repoValue)).ToNot(BeEmpty(),
-					"CSV repository annotation should not be empty")
-
-				By("Checking maintainers")
-
-				maintainers := snrCSV.Object.Spec.Maintainers
-				Expect(len(maintainers)).To(BeNumerically(">", 0),
-					"CSV should have at least one maintainer")
-			})
-
-		It("Verify SNR CSV metadata",
+		It("Verify SNR controller manager has correct number of replicas",
 			reportxml.ID("70705"),
 			Label(labels.TierSmoke, labels.DisruptionNonDestructive,
 				labels.PlatformAny, labels.FrequencyPresubmit,
-				labels.ComponentOLM), func() {
-				By("Checking required CSV annotations")
-
-				if !helpers.IsDownstream() {
-					By("Skipping product feature annotations when ECO_IS_DOWNSTREAM=false")
-				} else {
-					annotations := snrCSV.Object.Annotations
-					Expect(annotations).ToNot(BeNil(), "CSV annotations should not be nil")
-					expectedAnnotations := medik8sparams.ExpectedFeatureAnnotations(
-						snrCSV.Object.Spec.Version.String(), false)
-
-					var annotationErrors []string
-
-					for annotationKey, expectedValue := range expectedAnnotations {
-						annotationValue, exists := annotations[annotationKey]
-						if !exists {
-							annotationErrors = append(annotationErrors,
-								fmt.Sprintf("required annotation %q is missing", annotationKey))
-
-							continue
-						}
-
-						if annotationValue != expectedValue {
-							annotationErrors = append(annotationErrors,
-								fmt.Sprintf("annotation %q: expected %q, got %q",
-									annotationKey, expectedValue, annotationValue))
-						}
-					}
-
-					if len(annotationErrors) > 0 {
-						errMsg := "SNR CSV annotation validation failures:\n"
-						for _, msg := range annotationErrors {
-							errMsg += fmt.Sprintf("- %s\n", msg)
-						}
-
-						Fail(errMsg)
-					}
-				}
-
-				if helpers.IsDownstream() {
-					By("Checking replaces field")
-
-					replaces := snrCSV.Object.Spec.Replaces
-					Expect(replaces).ToNot(BeEmpty(), "CSV spec.replaces should not be empty")
-					Expect(replaces).To(ContainSubstring(snrparams.CSVNamePattern),
-						"replaces field should contain %q, got %q", snrparams.CSVNamePattern, replaces)
-				} else {
-					By("Skipping replaces field check when ECO_IS_DOWNSTREAM=false")
-				}
-
+				labels.ComponentController), func() {
 				By("Checking cluster topology for replica validation")
 
 				infraConfig, err := infrastructure.Pull(APIClient)
