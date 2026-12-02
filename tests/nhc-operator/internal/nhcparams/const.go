@@ -150,8 +150,11 @@ const (
 	// from other specs' TestRemediationTemplate CRs.
 	MultiTemplateKind = "MultiTemplateRemediationTemplate"
 
+	// MultiTemplateResource is the API resource for the dedicated template Kind.
+	MultiTemplateResource = "multitemplateremediationtemplates"
+
 	// MultiTemplateCRDName is the CRD name for MultiTemplateKind.
-	MultiTemplateCRDName = "multitemplateremediationtemplates.test.medik8s.io"
+	MultiTemplateCRDName = MultiTemplateResource + "." + TestRemediationGroup
 
 	// MultiTemplateName1 is the first annotated MultiTemplateRemediationTemplate CR used to verify
 	// the webhook accepts multiple templates of the same Kind (OCP-74932).
@@ -161,14 +164,23 @@ const (
 	// the webhook accepts multiple templates of the same Kind (OCP-74932).
 	MultiTemplateName2 = "multi-template-2"
 
-	// MultiTemplateClusterRoleName is the ClusterRole granting the NHC controller-manager SA
-	// get/list/watch on multitemplateremediationtemplates. The webhook lists this Kind cluster-wide
-	// (as the controller SA) to check the multiple-templates-support annotation; without this RBAC
-	// the List returns Forbidden and the webhook rejects the duplicate-kind escalation (OCP-74932).
+	// MultiTemplateClusterRoleName is the test provider's ClusterRole.
 	MultiTemplateClusterRoleName = "multi-template-cluster-role"
 
-	// MultiTemplateClusterRoleBindingName is the ClusterRoleBinding for the above role.
-	MultiTemplateClusterRoleBindingName = "multi-template-binding"
+	// LegacyMultiTemplateBindingName is the direct grant that older versions of OCP-74932 created.
+	LegacyMultiTemplateBindingName = "multi-template-binding"
+
+	// WAOControllerServiceAccount runs the NHC admission webhook when WAO installs NHC.
+	WAOControllerServiceAccount = "workload-availability-operator-controller-manager"
+
+	// RemediationAggregationLabel selects provider roles for NHC's aggregate ClusterRole.
+	RemediationAggregationLabel = "rbac.ext-remediation/aggregate-to-ext-remediation"
+
+	// NHCAggregateRoleName is the ClusterRole that NHC creates for provider permissions.
+	NHCAggregateRoleName = "node-healthcheck-operator-aggregation"
+
+	// MultiTemplateAccessTimeout bounds the wait for aggregation and webhook access.
+	MultiTemplateAccessTimeout = 2 * time.Minute
 
 	// NHCControllerServiceAccount is the NHC controller's ServiceAccount name.
 	NHCControllerServiceAccount = "node-healthcheck-controller-manager"

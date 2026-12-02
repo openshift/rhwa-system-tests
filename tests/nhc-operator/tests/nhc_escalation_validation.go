@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,6 +15,7 @@ import (
 	. "github.com/medik8s/system-tests/tests/internal/medik8sinittools"
 	"github.com/medik8s/system-tests/tests/nhc-operator/internal/nhcparams"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -168,12 +170,7 @@ var _ = Describe("NHC Escalation -- Validation and Webhook",
 				Label(labels.TierAcceptance, labels.PlatformAny,
 					labels.ComponentWebhook), func() {
 					nhcName := nhcparams.NHCEscalationValidationPrefix + "-multi-tmpl"
-
-					By("Creating two same-Kind TestRemediationTemplates that support multiple templates")
-
 					tmpl1, tmpl2 := setupMultipleTemplateSupport(ctx)
-
-					DeferCleanup(func() { cleanupMultipleTemplateSupport(ctx) })
 
 					By("Creating NHC with two same-Kind templates carrying the multiple-templates annotation")
 
@@ -181,9 +178,26 @@ var _ = Describe("NHC Escalation -- Validation and Webhook",
 					step2 := multiTemplateStepRaw(tmpl2, 1, "120s") // same Kind as step1, annotation supported
 
 					nhc := buildNHCWithEscalationRaw(nhcName, []map[string]interface{}{step1, step2})
-					err := APIClient.Create(ctx, nhc)
-					Expect(err).ToNot(HaveOccurred(),
-						"NHC creation should succeed when duplicate-kind templates support multiple templates")
+					// Under WAO the webhook runs as WAO's account, which can gain list access after NHC's.
+					// Retry only the duplicate-kind rejection. AlreadyExists after an earlier attempt means
+					// the server stored that attempt even though the client saw an error.
+					attempted := false
+					Eventually(ctx, func(pollCtx context.Context) error {
+						err := APIClient.Create(pollCtx, nhc.DeepCopy())
+						if attempted && k8serrors.IsAlreadyExists(err) {
+							return nil
+						}
+						attempted = true
+						if err != nil && !strings.Contains(err.Error(), nhcparams.EscalationWebhookDuplicateKind) {
+							return StopTrying("NHC creation failed").Wrap(err)
+						}
+
+						return err
+					}, nhcparams.MultiTemplateAccessTimeout, nhcparams.DefaultPollInterval).Should(Succeed(),
+						func() string {
+							return fmt.Sprintf("NHC has list permission. Admission must also read the two annotated %s objects. %s",
+								nhcparams.MultiTemplateKind, describeWAOMultiTemplateAccess(ctx))
+						})
 					created := &unstructured.Unstructured{}
 					created.SetGroupVersionKind(nhcGVK)
 					Expect(APIClient.Get(ctx, client.ObjectKey{Name: nhcName}, created)).To(Succeed(),

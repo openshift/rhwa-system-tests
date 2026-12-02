@@ -16,6 +16,7 @@ import (
 	"github.com/medik8s/system-tests/tests/internal/medik8sparams"
 	"github.com/medik8s/system-tests/tests/nhc-operator/internal/nhcparams"
 
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -1062,117 +1063,147 @@ func multiTemplateStepRaw(templateName string, order int64, timeout string) map[
 // multiple-templates-support annotation, so the NHC webhook permits multiple templates of
 // this Kind within one escalation chain.
 func buildAnnotatedMultiTemplate(name string) *unstructured.Unstructured {
-	return &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": nhcparams.TestRemediationGroup + "/" + nhcparams.TestRemediationVersion,
-			"kind":       nhcparams.MultiTemplateKind,
-			"metadata": map[string]interface{}{
-				"name": name,
-				"annotations": map[string]interface{}{
-					nhcparams.MultipleTemplatesSupportAnnotation: "true",
-				},
-			},
-		},
-	}
+	tmpl := &unstructured.Unstructured{}
+	tmpl.SetGroupVersionKind(multiTemplateGVK)
+	tmpl.SetName(name)
+	tmpl.SetAnnotations(map[string]string{nhcparams.MultipleTemplatesSupportAnnotation: "true"})
+
+	return tmpl
 }
 
-// setupMultipleTemplateSupport creates a dedicated MultiTemplateRemediationTemplate CRD (idempotent)
-// and two CRs of that Kind that both carry the multiple-templates-support annotation. The webhook
-// lists every template of the referenced Kind cluster-wide and requires all of them to be annotated;
-// a dedicated Kind (not the shared TestRemediationTemplate) guarantees the List returns only these
-// two annotated CRs, isolated from other specs' TestRemediationTemplate CRs. It also grants the NHC
-// controller-manager SA get/list/watch on the new CRD: the webhook performs that cluster-wide List
-// as the controller SA, so without this RBAC the List returns Forbidden and the annotation check
-// fails closed, rejecting the duplicate-kind escalation (OCP-74932). Returns the two CR names.
+// setupMultipleTemplateSupport installs the test provider and its two annotated templates.
 func setupMultipleTemplateSupport(ctx context.Context) (string, string) {
-	By("Creating MultiTemplateRemediationTemplate CRD")
+	removeStaleMultiTemplateRBAC(ctx)
+
+	By("Creating the MultiTemplateRemediationTemplate CRD")
 
 	crd := buildTestCRD(nhcparams.MultiTemplateCRDName, nhcparams.MultiTemplateKind,
-		"multitemplateremediationtemplates", "multitemplateremediationtemplate", "mtrt")
-
-	if err := APIClient.Create(ctx, crd); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create MultiTemplateRemediationTemplate CRD: %v", err))
-	}
-
+		nhcparams.MultiTemplateResource, "multitemplateremediationtemplate", "mtrt")
+	Expect(client.IgnoreAlreadyExists(APIClient.Create(ctx, crd))).To(Succeed())
 	waitForCRDEstablished(ctx, nhcparams.MultiTemplateCRDName)
 
-	By("Creating two annotated MultiTemplateRemediationTemplate CRs")
+	By("Creating two annotated MultiTemplateRemediationTemplate objects")
 
 	for _, name := range []string{nhcparams.MultiTemplateName1, nhcparams.MultiTemplateName2} {
 		tmpl := buildAnnotatedMultiTemplate(name)
-		if err := APIClient.Create(ctx, tmpl); err != nil && !k8serrors.IsAlreadyExists(err) {
-			Fail(fmt.Sprintf("Failed to create annotated MultiTemplateRemediationTemplate %q: %v", name, err))
+		err := APIClient.Create(ctx, tmpl)
+		if k8serrors.IsAlreadyExists(err) {
+			err = APIClient.Get(ctx, client.ObjectKey{Name: name}, tmpl)
 		}
+		Expect(err).ToNot(HaveOccurred(), "Create or read %s %q", nhcparams.MultiTemplateKind, name)
+		Expect(tmpl.GetAnnotations()).To(HaveKeyWithValue(nhcparams.MultipleTemplatesSupportAnnotation, "true"),
+			"Existing template %q must match the annotated test fixture", name)
+		Expect(tmpl.GetOwnerReferences()).To(BeEmpty(), "Template %q has another owner", name)
+		uid := tmpl.GetUID()
+		DeferCleanup(func() error {
+			return client.IgnoreNotFound(APIClient.Delete(ctx, tmpl, client.Preconditions{UID: &uid}))
+		})
 	}
 
-	By("Creating RBAC for the NHC webhook to list MultiTemplateRemediationTemplate CRs")
-
-	clusterRole := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: nhcparams.MultiTemplateClusterRoleName,
-		},
-		Rules: []rbacv1.PolicyRule{{
-			APIGroups: []string{nhcparams.TestRemediationGroup},
-			Resources: []string{"multitemplateremediationtemplates"},
-			Verbs:     []string{"get", "list", "watch"},
-		}},
-	}
-
-	if err := APIClient.Create(ctx, clusterRole); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create MultiTemplate ClusterRole: %v", err))
-	}
-
-	clusterRoleBinding := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: nhcparams.MultiTemplateClusterRoleBindingName,
-		},
-		Subjects: []rbacv1.Subject{{
-			Kind:      "ServiceAccount",
-			Name:      nhcparams.NHCControllerServiceAccount,
-			Namespace: medik8sparams.OperatorNs,
-		}},
-		RoleRef: rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
-			Kind:     "ClusterRole",
-			Name:     nhcparams.MultiTemplateClusterRoleName,
-		},
-	}
-
-	if err := APIClient.Create(ctx, clusterRoleBinding); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create MultiTemplate ClusterRoleBinding: %v", err))
-	}
+	providerRule := installMultiTemplateProviderRole(ctx)
+	waitForMultiTemplateListPermission(ctx, providerRule)
 
 	return nhcparams.MultiTemplateName1, nhcparams.MultiTemplateName2
 }
 
-// cleanupMultipleTemplateSupport deletes the two annotated MultiTemplateRemediationTemplate CRs
-// and the RBAC granting the NHC controller-manager SA access to that Kind.
-func cleanupMultipleTemplateSupport(ctx context.Context) {
-	for _, name := range []string{nhcparams.MultiTemplateName1, nhcparams.MultiTemplateName2} {
-		deleteMultiTemplate(ctx, name)
-	}
+// removeStaleMultiTemplateRBAC deletes test RBAC that an interrupted run left behind. Older
+// versions of OCP-74932 bound the test role directly to NHC instead of aggregating it.
+func removeStaleMultiTemplateRBAC(ctx context.Context) {
+	By("Removing test RBAC left by an interrupted run")
 
-	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: nhcparams.MultiTemplateClusterRoleBindingName}}
-	if err := APIClient.Delete(ctx, crb); err != nil && !k8serrors.IsNotFound(err) {
-		GinkgoWriter.Printf("WARNING: failed to delete MultiTemplate ClusterRoleBinding: %v\n", err)
-	}
-
-	cr := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: nhcparams.MultiTemplateClusterRoleName}}
-	if err := APIClient.Delete(ctx, cr); err != nil && !k8serrors.IsNotFound(err) {
-		GinkgoWriter.Printf("WARNING: failed to delete MultiTemplate ClusterRole: %v\n", err)
-	}
+	err := APIClient.ClusterRoleBindings().Delete(ctx, nhcparams.LegacyMultiTemplateBindingName, metav1.DeleteOptions{})
+	Expect(client.IgnoreNotFound(err)).To(Succeed(),
+		"Remove ClusterRoleBinding %q", nhcparams.LegacyMultiTemplateBindingName)
+	err = APIClient.ClusterRoles().Delete(ctx, nhcparams.MultiTemplateClusterRoleName, metav1.DeleteOptions{})
+	Expect(client.IgnoreNotFound(err)).To(Succeed(),
+		"Remove ClusterRole %q", nhcparams.MultiTemplateClusterRoleName)
 }
 
-// deleteMultiTemplate best-effort deletes a MultiTemplateRemediationTemplate CR by name,
-// tolerating NotFound.
-func deleteMultiTemplate(ctx context.Context, name string) {
-	tmpl := &unstructured.Unstructured{}
-	tmpl.SetGroupVersionKind(multiTemplateGVK)
-	tmpl.SetName(name)
+// installMultiTemplateProviderRole creates the labeled provider role and returns its rule.
+func installMultiTemplateProviderRole(ctx context.Context) rbacv1.PolicyRule {
+	By("Installing the labeled provider ClusterRole")
 
-	if err := APIClient.Delete(ctx, tmpl); err != nil && !k8serrors.IsNotFound(err) {
-		GinkgoWriter.Printf("WARNING: failed to delete MultiTemplateRemediationTemplate %q: %v\n", name, err)
+	rule := rbacv1.PolicyRule{
+		APIGroups: []string{nhcparams.TestRemediationGroup},
+		Resources: []string{nhcparams.MultiTemplateResource},
+		Verbs:     []string{"get", "list", "watch"},
 	}
+	role := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   nhcparams.MultiTemplateClusterRoleName,
+			Labels: map[string]string{nhcparams.RemediationAggregationLabel: "true"},
+		},
+		Rules: []rbacv1.PolicyRule{rule},
+	}
+	roles := APIClient.ClusterRoles()
+	installed, err := roles.Create(ctx, role, metav1.CreateOptions{})
+	Expect(err).ToNot(HaveOccurred(), "Install provider ClusterRole %q", role.Name)
+	DeferCleanup(func() error {
+		return client.IgnoreNotFound(roles.Delete(ctx, installed.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &installed.UID},
+		}))
+	})
+
+	return rule
+}
+
+// reviewMultiTemplateList asks the API server whether a ServiceAccount in the operator namespace
+// can list the test provider's templates cluster-wide.
+func reviewMultiTemplateList(
+	ctx context.Context, serviceAccount string,
+) (*authorizationv1.SubjectAccessReviewStatus, error) {
+	namespace := medik8sparams.OperatorNs
+	review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+		User:   fmt.Sprintf("system:serviceaccount:%s:%s", namespace, serviceAccount),
+		Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + namespace, "system:authenticated"},
+		ResourceAttributes: &authorizationv1.ResourceAttributes{
+			Group: nhcparams.TestRemediationGroup, Resource: nhcparams.MultiTemplateResource, Verb: "list",
+		},
+	}}
+	result, err := APIClient.K8sClient.AuthorizationV1().SubjectAccessReviews().Create(ctx, review, metav1.CreateOptions{})
+	if err != nil {
+		return nil, err
+	}
+
+	return &result.Status, nil
+}
+
+// waitForMultiTemplateListPermission checks both the aggregated rule and NHC's effective access.
+func waitForMultiTemplateListPermission(ctx context.Context, providerRule rbacv1.PolicyRule) {
+	By("Waiting for NHC to receive permission to list the provider's templates through aggregation")
+
+	Eventually(ctx, func(check Gomega, pollCtx context.Context) {
+		aggregate, err := APIClient.ClusterRoles().Get(pollCtx, nhcparams.NHCAggregateRoleName, metav1.GetOptions{})
+		check.Expect(err).ToNot(HaveOccurred())
+		check.Expect(aggregate.Rules).To(ContainElement(providerRule),
+			"ClusterRole %q must include the provider rule", aggregate.Name)
+		status, err := reviewMultiTemplateList(pollCtx, nhcparams.NHCControllerServiceAccount)
+		check.Expect(err).ToNot(HaveOccurred())
+		check.Expect(status.Allowed).To(BeTrue(), "List permission for %s on %s: %+v",
+			nhcparams.NHCControllerServiceAccount, nhcparams.MultiTemplateCRDName, status)
+	}, nhcparams.MultiTemplateAccessTimeout, nhcparams.DefaultPollInterval).Should(Succeed())
+}
+
+// describeWAOMultiTemplateAccess reports whether WAO's account, which serves NHC admission when WAO
+// installs NHC, can list the test provider's templates. It explains admission failures under WAO.
+func describeWAOMultiTemplateAccess(ctx context.Context) string {
+	namespace, account := medik8sparams.OperatorNs, nhcparams.WAOControllerServiceAccount
+	_, err := APIClient.K8sClient.CoreV1().ServiceAccounts(namespace).Get(ctx, account, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return fmt.Sprintf("ServiceAccount %s/%s does not exist, so WAO does not serve NHC admission", namespace, account)
+	}
+
+	if err != nil {
+		return fmt.Sprintf("Could not read ServiceAccount %s/%s: %v", namespace, account, err)
+	}
+
+	status, err := reviewMultiTemplateList(ctx, account)
+	if err != nil {
+		return fmt.Sprintf("SubjectAccessReview for %s/%s failed: %v", namespace, account, err)
+	}
+
+	return fmt.Sprintf("WAO account %s/%s can list %s: %t (reason: %q)",
+		namespace, account, nhcparams.MultiTemplateCRDName, status.Allowed, status.Reason)
 }
 
 // cleanupTestRemediationCR safely deletes a TestRemediation CR by name.
