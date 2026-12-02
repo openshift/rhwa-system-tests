@@ -425,17 +425,22 @@ the duplicate for remediators that do not support this feature.
 
 ### 25. Multiple Same-Kind Templates Accepted ([OCP-74932](https://polarion.engineering.redhat.com/polarion/#/project/OSE/workitem?id=OCP-74932))
 
-Companion to the negative case above: creates two `TestRemediationTemplate` CRs
-of the same Kind that both carry the `multiple-templates-support` annotation, then
-creates an NHC CR with escalating remediations referencing both. Verifies the
-webhook accepts multiple templates of the same Kind when every template of that
-Kind supports the feature.
+The test creates two `MultiTemplateRemediationTemplate` objects with the
+`remediation.medik8s.io/multiple-templates-support` annotation. Its provider
+ClusterRole grants `get`, `list`, and `watch` on that template resource.
+The label `rbac.ext-remediation/aggregate-to-ext-remediation: "true"` adds
+these permissions to NHC's aggregate ClusterRole. Setup first deletes the
+test ClusterRole and the direct `multi-template-binding` ClusterRoleBinding
+from older versions of this test if an interrupted run left them behind.
+When WAO serves NHC admission, a failure message reports whether WAO's
+ServiceAccount can list the templates.
 
-- **Operators**: NHC v0.12.0+
+- **Operators**: NHC v0.12.0+ and the SNR CRD
 - **Cluster**: Any (no node disruption)
 - **Environment**: Connected or disconnected
 - **Standalone**: `ginkgo --label-filter="nhc && disruption:nondestructive" --focus="accepted when templates support multiple" ./tests/nhc-operator/...`
-- **Pass criteria**: NHC CR is created and persisted
+- **Pass criteria**: NHC's aggregate role contains the provider rule. A SubjectAccessReview confirms that NHC can list the templates. The API server accepts an NHC that references both templates, and the test reads it back.
+- **Cleanup**: The test removes the NHC, both templates, and the provider ClusterRole. It retains the template CRD for later runs.
 
 ### 26. Escalation Order Change Rejected During Active Remediation ([OCP-60865](https://polarion.engineering.redhat.com/polarion/#/project/OSE/workitem?id=OCP-60865))
 
