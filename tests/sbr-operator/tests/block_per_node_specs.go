@@ -24,7 +24,40 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		labels.DisruptionDestructive, labels.PlatformAny, labels.FrequencyWeekly), func() {
 		It("RHWA-2092-02 API loss with healthy storage - No worker reboots", reportxml.ID("RHWA-2092-02"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-02")
-			test.runBPN02()
+
+			By("Complete the baseline and confirm that all observers are ready.")
+			test.prepareNodesAndCreateSBRConfig()
+			test.createActiveNHCAndSBRTemplate()
+			test.waitForAgentAndStorageReadiness()
+			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+			By("Block API access on one worker. Confirm transport failure while storage remains healthy.")
+			targetFault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockAPILoss, false)
+			test.applyAndConfirmNetworkFault(targetFault)
+
+			By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for 300 seconds.")
+			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+			By("Restore the first worker's API access before the all-worker fault.")
+			test.removeNetworkFault(targetFault)
+			test.waitForWorkerRecovery(corev1.ConditionFalse)
+
+			By("Block API access on all selected workers. Confirm each transport failure.")
+			test.applyAndConfirmNetworkFault(targetFault)
+			for _, index := range test.peerIndices() {
+				fault := test.prepareAndTrackNetworkFault(index, sbrutils.BlockAPILoss, false)
+				test.applyAndConfirmNetworkFault(fault)
+			}
+
+			By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for another 300 seconds.")
+			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+			By("Restore API access on all workers. Require full worker recovery.")
+			test.removeTrackedNetworkFaults()
+			test.waitForWorkerRecovery(corev1.ConditionFalse)
+
+			By("Observe POST_RESTORE before common cleanup.")
+			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
 		})
 		It("RHWA-2092-03 Broad storage loss - NHC remediates only one worker", reportxml.ID("RHWA-2092-03"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-03")
@@ -234,7 +267,28 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		})
 		It("RHWA-2092-05 One worker loses cluster communication - No worker reboots", reportxml.ID("RHWA-2092-05"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-05")
-			test.runBPN05()
+
+			By("Complete the baseline and confirm all observers are ready.")
+			test.prepareNodesAndCreateSBRConfig()
+			test.createActiveNHCAndSBRTemplate()
+			test.waitForAgentAndStorageReadiness()
+			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+			By("Prepare the singleton-isolation rules with explicit storage and SSH exceptions.")
+			fault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockSingletonIsolation, false)
+
+			By("Activate the rules. Confirm blocked API and peer transport from worker A.")
+			test.applyAndConfirmNetworkFault(fault)
+
+			By("Observe actual host boot IDs and target CR events for NO_REBOOT.")
+			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+			By("Remove the isolation rules. Require restored connections and False storage health.")
+			test.removeTrackedNetworkFaults()
+			test.waitForHealthyStorage()
+
+			By("Observe POST_RESTORE before common cleanup.")
+			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
 		})
 		It("RHWA-2092-06 One worker loses storage - NHC requests reboot and SBR evicts the Pod", reportxml.ID("RHWA-2092-06"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-06")
@@ -362,11 +416,87 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		})
 		It("RHWA-2092-08 Planned agent Pod replacement - The host does not reboot", reportxml.ID("RHWA-2092-08"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-08")
-			test.runBPN08()
+			test.watcherGroupSize = 1
+			By("Complete the baseline and confirm observers are ready.")
+			test.prepareNodesAndCreateSBRConfig()
+			test.createPausedNHCAndSBRTemplate()
+			test.waitForAgentAndStorageReadiness()
+			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+			By("Record the target agent Pod UID and all host boot IDs.")
+			var original *corev1.Pod
+			Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
+				var err error
+				original, err = test.findTargetAgentPod(ctx)
+
+				return err
+			})).To(Succeed())
+			test.assignedProbe = test.prepareWatcherProbe()
+			Expect(test.assignedProbe.writer.pod.UID).To(Equal(original.UID),
+				"The saved assignment must identify the agent Pod selected for normal deletion")
+			test.assertCurrentHostBootIDsMatch()
+
+			By("Delete only the target agent Pod through normal Kubernetes deletion.")
+			test.deleteAgentPodByUID(original)
+
+			By("Require a different agent Pod UID on the same target Node within AGENT_READY.")
+			test.waitForReadyReplacementAndHealthyStorage(original)
+
+			By("Require the replacement agent to become Ready and the target storage condition to be False.")
+			test.waitForHealthyStorage()
+
+			By("Continue unchanged-host-boot observation for NO_REBOOT after the replacement becomes Ready.")
+			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+			By("Complete common cleanup.")
 		})
 		It("RHWA-2092-09 Kubelet stops with healthy storage - The host does not reboot", reportxml.ID("RHWA-2092-09"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-09")
-			test.runBPN09()
+
+			By("Complete the baseline and confirm observers are ready.")
+			test.prepareNodesAndCreateSBRConfig()
+			test.createActiveNHCAndSBRTemplate()
+			test.waitForAgentAndStorageReadiness()
+			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+			By("Record the target agent container before stopping kubelet.")
+			var originalAgent *corev1.Pod
+			Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
+				var err error
+				originalAgent, err = test.findTargetAgentPod(ctx)
+
+				return err
+			})).To(Succeed())
+			originalContainerID := bpnProbeContainerID(originalAgent, sbrparams.AgentContainerName)
+			Expect(originalContainerID).NotTo(BeEmpty(), "The original agent must have a running CRI-O container")
+
+			By("Stop target kubelet through SSH.")
+			settings := &bpnHostSettings{host: test.nodes[0].host, kubeletStopped: true}
+			test.hostSettings = settings
+			test.disrupted = true
+			_, err := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl stop kubelet")
+			AddReportEntry("kubelet-stop-command", fmt.Sprint(err))
+
+			By("Confirm systemctl is-active kubelet reports inactive.")
+			state := test.runHost("systemctl is-active kubelet || test \"$(systemctl is-active kubelet)\" = inactive")
+			Expect(state).To(ContainSubstring("inactive"))
+
+			By("Hold kubelet inactive for NO_REBOOT. Continue host boot-ID and API observations.")
+			test.observeKubeletStopped(originalContainerID)
+
+			By("Start kubelet through SSH. Confirm that it is active.")
+			Eventually(func() error {
+				_, startErr := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl start kubelet && systemctl is-active --quiet kubelet")
+
+				return startErr
+			}, sbrparams.BPNRelease, sbrparams.BPNPoll).Should(Succeed())
+			settings.kubeletStopped = false
+
+			By("Require the Node to return Ready. Observe POST_RESTORE.")
+			test.waitForReadyNodesWithExpectedBootIDs()
+			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+
+			By("Complete common cleanup.")
 		})
 		It("RHWA-2092-10 Peer storage timeouts - Peers still process the target request", reportxml.ID("RHWA-2092-10"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-10")
@@ -422,7 +552,42 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		})
 		It("RHWA-2092-11 Worker group partition with healthy storage - No worker reboots", reportxml.ID("RHWA-2092-11"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-11")
-			test.runBPN11()
+
+			By("Complete the baseline and confirm observers are ready.")
+			test.prepareNodesAndCreateSBRConfig()
+			test.createActiveNHCAndSBRTemplate()
+			test.waitForAgentAndStorageReadiness()
+			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+			By("Prepare rules for both directions of the worker-group partition.")
+			faults := []*sbrutils.BlockNetworkFault{test.prepareAndTrackNetworkFault(0, sbrutils.BlockGroupPartition, false)}
+			// The peers keep their connections to each other.
+			for _, index := range test.peerIndices() {
+				network := test.networks[index]
+				network.Peers = nil
+				for _, address := range test.nodes[0].initial.Status.Addresses {
+					if address.Type == corev1.NodeInternalIP || address.Type == corev1.NodeExternalIP {
+						network.Peers = append(network.Peers, address.Address)
+					}
+				}
+				test.networks[index] = network
+				faults = append(faults, test.prepareAndTrackNetworkFault(index, sbrutils.BlockGroupPartition, false))
+			}
+
+			By("Activate all rules. Confirm blocked cross-group transport and retained API transport.")
+			for _, fault := range faults {
+				test.applyAndConfirmNetworkFault(fault)
+			}
+
+			By("Observe all selected Nodes for NO_REBOOT after the last rule becomes active.")
+			test.observePartitionWithHealthyAPI()
+
+			By("Remove all partition rules. Confirm cross-group transport returns.")
+			test.removeTrackedNetworkFaults()
+			test.waitForHealthyStorage()
+
+			By("Observe POST_RESTORE before common cleanup.")
+			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
 		})
 		It("RHWA-2092-15A Held Pod during cleanup - CR deletion releases SBR restrictions", reportxml.ID("RHWA-2092-15A"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-15A")
@@ -1008,196 +1173,6 @@ func (test *bpnFixture) observeBPNRequestWithoutRepeat(request *unstructured.Uns
 			return test.checkLiveRequestIdentity(ctx, request)
 		})
 	})
-}
-
-func (test *bpnFixture) runBPN02() {
-	GinkgoHelper()
-	By("Complete the baseline and confirm that all observers are ready.")
-	test.prepareNodesAndCreateSBRConfig()
-	test.createActiveNHCAndSBRTemplate()
-	test.waitForAgentAndStorageReadiness()
-	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-	By("Block API access on one worker. Confirm transport failure while storage remains healthy.")
-	targetFault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockAPILoss, false)
-	test.applyAndConfirmNetworkFault(targetFault)
-
-	By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for 300 seconds.")
-	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-	By("Restore the first worker's API access before the all-worker fault.")
-	test.removeNetworkFault(targetFault)
-	test.waitForWorkerRecovery(corev1.ConditionFalse)
-
-	By("Block API access on all selected workers. Confirm each transport failure.")
-	test.applyAndConfirmNetworkFault(targetFault)
-	for _, index := range test.peerIndices() {
-		fault := test.prepareAndTrackNetworkFault(index, sbrutils.BlockAPILoss, false)
-		test.applyAndConfirmNetworkFault(fault)
-	}
-
-	By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for another 300 seconds.")
-	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-	By("Restore API access on all workers. Require full worker recovery.")
-	test.removeTrackedNetworkFaults()
-	test.waitForWorkerRecovery(corev1.ConditionFalse)
-
-	By("Observe POST_RESTORE before common cleanup.")
-	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
-}
-
-func (test *bpnFixture) runBPN05() {
-	GinkgoHelper()
-	By("Complete the baseline and confirm all observers are ready.")
-	test.prepareNodesAndCreateSBRConfig()
-	test.createActiveNHCAndSBRTemplate()
-	test.waitForAgentAndStorageReadiness()
-	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-	By("Prepare the singleton-isolation rules with explicit storage and SSH exceptions.")
-	fault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockSingletonIsolation, false)
-
-	By("Activate the rules. Confirm blocked API and peer transport from worker A.")
-	test.applyAndConfirmNetworkFault(fault)
-
-	By("Observe actual host boot IDs and target CR events for NO_REBOOT.")
-	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-	By("Remove the isolation rules. Require restored connections and False storage health.")
-	test.removeTrackedNetworkFaults()
-	test.waitForHealthyStorage()
-
-	By("Observe POST_RESTORE before common cleanup.")
-	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
-}
-
-func (test *bpnFixture) runBPN08() {
-	GinkgoHelper()
-	if !test.probeOnly {
-		test.watcherGroupSize = 1
-	}
-	By("Complete the baseline and confirm observers are ready.")
-	test.prepareNodesAndCreateSBRConfig()
-	test.createPausedNHCAndSBRTemplate()
-	test.waitForAgentAndStorageReadiness()
-	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-	By("Record the target agent Pod UID and all host boot IDs.")
-	var original *corev1.Pod
-	Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
-		var err error
-		original, err = test.findTargetAgentPod(ctx)
-
-		return err
-	})).To(Succeed())
-	if !test.probeOnly {
-		test.assignedProbe = test.prepareWatcherProbe()
-		Expect(test.assignedProbe.writer.pod.UID).To(Equal(original.UID),
-			"The saved assignment must identify the agent Pod selected for normal deletion")
-	}
-	test.assertCurrentHostBootIDsMatch()
-
-	By("Delete only the target agent Pod through normal Kubernetes deletion.")
-	test.deleteAgentPodByUID(original)
-
-	By("Require a different agent Pod UID on the same target Node within AGENT_READY.")
-	test.waitForReadyReplacementAndHealthyStorage(original)
-
-	By("Require the replacement agent to become Ready and the target storage condition to be False.")
-	test.waitForHealthyStorage()
-
-	By("Continue unchanged-host-boot observation for NO_REBOOT after the replacement becomes Ready.")
-	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-	By("Complete common cleanup.")
-}
-
-func (test *bpnFixture) runBPN09() {
-	GinkgoHelper()
-	By("Complete the baseline and confirm observers are ready.")
-	test.prepareNodesAndCreateSBRConfig()
-	test.createActiveNHCAndSBRTemplate()
-	test.waitForAgentAndStorageReadiness()
-	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-	By("Record the target agent container before stopping kubelet.")
-	var originalAgent *corev1.Pod
-	Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
-		var err error
-		originalAgent, err = test.findTargetAgentPod(ctx)
-
-		return err
-	})).To(Succeed())
-	originalContainerID := bpnProbeContainerID(originalAgent, sbrparams.AgentContainerName)
-	Expect(originalContainerID).NotTo(BeEmpty(), "The original agent must have a running CRI-O container")
-
-	By("Stop target kubelet through SSH.")
-	settings := &bpnHostSettings{host: test.nodes[0].host, kubeletStopped: true}
-	test.hostSettings = settings
-	test.disrupted = true
-	_, err := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl stop kubelet")
-	AddReportEntry("kubelet-stop-command", fmt.Sprint(err))
-
-	By("Confirm systemctl is-active kubelet reports inactive.")
-	state := test.runHost("systemctl is-active kubelet || test \"$(systemctl is-active kubelet)\" = inactive")
-	Expect(state).To(ContainSubstring("inactive"))
-
-	By("Hold kubelet inactive for NO_REBOOT. Continue host boot-ID and API observations.")
-	test.observeKubeletStopped(originalContainerID)
-
-	By("Start kubelet through SSH. Confirm that it is active.")
-	Eventually(func() error {
-		_, startErr := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl start kubelet && systemctl is-active --quiet kubelet")
-
-		return startErr
-	}, sbrparams.BPNRelease, sbrparams.BPNPoll).Should(Succeed())
-	settings.kubeletStopped = false
-
-	By("Require the Node to return Ready. Observe POST_RESTORE.")
-	test.waitForReadyNodesWithExpectedBootIDs()
-	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
-
-	By("Complete common cleanup.")
-}
-
-func (test *bpnFixture) runBPN11() {
-	GinkgoHelper()
-	By("Complete the baseline and confirm observers are ready.")
-	test.prepareNodesAndCreateSBRConfig()
-	test.createActiveNHCAndSBRTemplate()
-	test.waitForAgentAndStorageReadiness()
-	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-	By("Prepare rules for both directions of the worker-group partition.")
-	faults := []*sbrutils.BlockNetworkFault{test.prepareAndTrackNetworkFault(0, sbrutils.BlockGroupPartition, false)}
-	// The peers keep their connections to each other.
-	for _, index := range test.peerIndices() {
-		network := test.networks[index]
-		network.Peers = nil
-		for _, address := range test.nodes[0].initial.Status.Addresses {
-			if address.Type == corev1.NodeInternalIP || address.Type == corev1.NodeExternalIP {
-				network.Peers = append(network.Peers, address.Address)
-			}
-		}
-		test.networks[index] = network
-		faults = append(faults, test.prepareAndTrackNetworkFault(index, sbrutils.BlockGroupPartition, false))
-	}
-
-	By("Activate all rules. Confirm blocked cross-group transport and retained API transport.")
-	for _, fault := range faults {
-		test.applyAndConfirmNetworkFault(fault)
-	}
-
-	By("Observe all selected Nodes for NO_REBOOT after the last rule becomes active.")
-	test.observePartitionWithHealthyAPI()
-
-	By("Remove all partition rules. Confirm cross-group transport returns.")
-	test.removeTrackedNetworkFaults()
-	test.waitForHealthyStorage()
-
-	By("Observe POST_RESTORE before common cleanup.")
-	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
 }
 
 func (test *bpnFixture) observeKubeletStopped(originalContainerID string) {

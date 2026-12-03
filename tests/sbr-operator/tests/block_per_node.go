@@ -48,7 +48,6 @@ type bpnBootSample struct {
 }
 
 type bpnFixture struct {
-	probeOnly                  bool
 	allowAdditionalTargetBoots bool
 	writers                    map[int]*bpnWriterProgress
 	assignedProbe              *bpnWatcherProbe
@@ -682,11 +681,6 @@ func (test *bpnFixture) reconcileNHCPause(ctx context.Context, paused bool) erro
 func (test *bpnFixture) waitForAgentAndStorageReadiness() {
 	if test.writerChecksRequired() {
 		test.waitForWriterProgress()
-	}
-	if test.probeOnly {
-		test.waitForHealthyStorage()
-
-		return
 	}
 	test.waitForAPICheck(
 		sbrparams.BPNAgentReady, "Each selected Node must run an agent", test.checkAgentReadiness)

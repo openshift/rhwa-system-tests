@@ -51,12 +51,9 @@ func TestBPNConfigurationRetirementKeepsDeletionPending(t *testing.T) {
 	APIClient = &clients.Settings{Client: clientfake.NewClientBuilder().WithObjects(config.DeepCopy()).Build()}
 	t.Cleanup(func() { APIClient = originalClient })
 	fixture := &bpnFixture{config: config}
-	for _, focused := range []bool{false, true} {
-		fixture.probeOnly = focused
-		err := fixture.deleteFixture(t.Context(), config)
-		if err == nil || !strings.Contains(err.Error(), "config-uid") || !strings.Contains(err.Error(), "worker-a") {
-			t.Fatalf("focused=%t: normal deletion must report the pending configuration and outstanding check: %v", focused, err)
-		}
+	err = fixture.deleteFixture(t.Context(), config)
+	if err == nil || !strings.Contains(err.Error(), "config-uid") || !strings.Contains(err.Error(), "worker-a") {
+		t.Fatalf("normal deletion must report the pending configuration and outstanding check: %v", err)
 	}
 }
 

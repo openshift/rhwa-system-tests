@@ -22,7 +22,62 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		It("RHWA-2092-20 Watcher storage reads fail - Healthy workers remain available",
 			reportxml.ID("RHWA-2092-20"), FlakeAttempts(1), func() {
 				test := newBPNFixture("RHWA-2092-20")
-				test.runBPN20()
+				test.watcherGroupSize = 1
+
+				By("Configure one target per watcher group. Establish a healthy baseline with active NHC.")
+				test.prepareNodesAndCreateSBRConfig()
+				test.createActiveNHCAndSBRTemplate()
+				test.waitForAgentAndStorageReadiness()
+				probe := test.prepareWatcherProbe()
+				test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+				By("Confirm both probe mappings can read and both Pods can reach the API.")
+				address, port := test.watcherAPIEndpoint()
+				for _, device := range []*bpnProbeDevice{&probe.writer, &probe.watcher} {
+					test.skipOrFailOnPrerequisiteError(device.directRead(test.ctx), "the RBD mapping must support direct reads")
+					test.skipOrFailOnPrerequisiteError(device.probeAPI(test.ctx, address, port),
+						"native TCP probes must reach the Kubernetes API from both Pods")
+				}
+				fault := &bpnWatcherReadFault{device: &probe.watcher, owner: string(test.config.GetUID())}
+				test.skipOrFailOnPrerequisiteError(fault.prepare(test.ctx), "isolated watcher read fault is unavailable")
+
+				By("Inject an I/O error on the watcher mapping only. Confirm the watcher direct read fails.")
+				Expect(test.checkWatcherProbeBindings(test.ctx, probe, true)).To(Succeed(),
+					"The writer and watcher must still reference the original probe claim")
+				restore := func(ctx context.Context) error { return test.restoreWatcherRead(ctx, probe, fault) }
+				DeferCleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), sbrparams.BPNCleanupPeriod)
+					defer cancel()
+					err := bpnCleanupPollWithin(ctx, restore)
+					if err != nil {
+						bpnRecoveryFailed = true
+					}
+					Expect(err).NotTo(HaveOccurred(), "Restore fault controls and the original Ready watcher's claim access")
+				})
+				test.disrupted = true
+				Expect(fault.activate(test.ctx)).To(Succeed(), "The fault must apply only to the watcher mapping")
+				Expect(fault.confirm(test.ctx)).To(Succeed(), "The watcher mapping must return a direct read I/O error")
+				activeAt := time.Now()
+				initialWrites, err := probe.writer.completedWrites(test.ctx)
+				Expect(err).NotTo(HaveOccurred(), "The writer's completed writes must be readable at the start of the fault")
+
+				By("Observe for NO_REBOOT. Require healthy storage, API access, and no request, cordon, taint, or reboot.")
+				test.observeWatcherReadFailure(probe, fault, address, port)
+				finalWrites, err := probe.writer.completedWrites(test.ctx)
+				Expect(err).NotTo(HaveOccurred(), "The writer's completed writes must be readable while the fault persists")
+				Expect(finalWrites).To(BeNumerically(">", initialWrites), "The writer must complete writes during the read fault")
+				Expect(probe.writer.directRead(test.ctx)).To(Succeed(), "The writer must still read its probe")
+				Expect(fault.confirm(test.ctx)).To(Succeed(), "The watcher's direct reads must still fail")
+				AddReportEntry("bpn-watcher-read-fault", map[string]interface{}{
+					"activeAt": activeAt, "checkedThrough": time.Now(),
+					"writerCompletedWritesAtStart": initialWrites, "writerCompletedWritesDuring": finalWrites,
+				})
+
+				By("Restore the watcher mapping. Require successful reads and full worker recovery before common cleanup.")
+				Expect(bpnCleanupPoll(sbrparams.BPNFaultReady, restore)).To(Succeed(),
+					"The original Ready watcher must read the probe after the fault is removed")
+				test.waitForWorkerRecovery(corev1.ConditionFalse)
+				test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
 			})
 	})
 
@@ -85,64 +140,4 @@ func (test *bpnFixture) restoreWatcherRead(
 	}
 
 	return probe.watcher.directRead(ctx)
-}
-
-func (test *bpnFixture) runBPN20() {
-	GinkgoHelper()
-	test.watcherGroupSize = 1
-
-	By("Configure one target per watcher group. Establish a healthy baseline with active NHC.")
-	test.prepareNodesAndCreateSBRConfig()
-	test.createActiveNHCAndSBRTemplate()
-	test.waitForAgentAndStorageReadiness()
-	probe := test.prepareWatcherProbe()
-	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-	By("Confirm both probe mappings can read and both Pods can reach the API.")
-	address, port := test.watcherAPIEndpoint()
-	for _, device := range []*bpnProbeDevice{&probe.writer, &probe.watcher} {
-		test.skipOrFailOnPrerequisiteError(device.directRead(test.ctx), "the RBD mapping must support direct reads")
-		test.skipOrFailOnPrerequisiteError(device.probeAPI(test.ctx, address, port),
-			"native TCP probes must reach the Kubernetes API from both Pods")
-	}
-	fault := &bpnWatcherReadFault{device: &probe.watcher, owner: string(test.config.GetUID())}
-	test.skipOrFailOnPrerequisiteError(fault.prepare(test.ctx), "isolated watcher read fault is unavailable")
-
-	By("Inject an I/O error on the watcher mapping only. Confirm the watcher direct read fails.")
-	Expect(test.checkWatcherProbeBindings(test.ctx, probe, true)).To(Succeed(),
-		"The writer and watcher must still reference the original probe claim")
-	restore := func(ctx context.Context) error { return test.restoreWatcherRead(ctx, probe, fault) }
-	DeferCleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), sbrparams.BPNCleanupPeriod)
-		defer cancel()
-		err := bpnCleanupPollWithin(ctx, restore)
-		if err != nil {
-			bpnRecoveryFailed = true
-		}
-		Expect(err).NotTo(HaveOccurred(), "Restore the fault controls and the original Ready watcher's access to its claim")
-	})
-	test.disrupted = true
-	Expect(fault.activate(test.ctx)).To(Succeed(), "The fault must apply only to the watcher mapping")
-	Expect(fault.confirm(test.ctx)).To(Succeed(), "The watcher mapping must return a direct read I/O error")
-	activeAt := time.Now()
-	initialWrites, err := probe.writer.completedWrites(test.ctx)
-	Expect(err).NotTo(HaveOccurred(), "The writer's completed writes must be readable at the start of the fault")
-
-	By("Observe for NO_REBOOT. Require healthy storage, API access, and no request, cordon, taint, or reboot.")
-	test.observeWatcherReadFailure(probe, fault, address, port)
-	finalWrites, err := probe.writer.completedWrites(test.ctx)
-	Expect(err).NotTo(HaveOccurred(), "The writer's completed writes must be readable while the fault persists")
-	Expect(finalWrites).To(BeNumerically(">", initialWrites), "The writer must complete writes during the read fault")
-	Expect(probe.writer.directRead(test.ctx)).To(Succeed(), "The writer must still read its probe")
-	Expect(fault.confirm(test.ctx)).To(Succeed(), "The watcher's direct reads must still fail")
-	AddReportEntry("bpn-watcher-read-fault", map[string]interface{}{
-		"activeAt": activeAt, "checkedThrough": time.Now(),
-		"writerCompletedWritesAtStart": initialWrites, "writerCompletedWritesDuring": finalWrites,
-	})
-
-	By("Restore the watcher mapping. Require successful reads and full worker recovery before common cleanup.")
-	Expect(bpnCleanupPoll(sbrparams.BPNFaultReady, restore)).To(Succeed(),
-		"The original Ready watcher must read the probe after the fault is removed")
-	test.waitForWorkerRecovery(corev1.ConditionFalse)
-	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
 }

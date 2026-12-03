@@ -59,9 +59,6 @@ func (test *bpnFixture) checkWorkerRecovery(ctx context.Context, targetStorageSt
 		return err
 	}
 
-	if test.probeOnly {
-		return test.refreshWriterProgress(ctx)
-	}
 	if test.writerChecksRequired() && targetStorageStatus == corev1.ConditionFalse {
 		if err := test.refreshWriterProgress(ctx); err != nil {
 			return err

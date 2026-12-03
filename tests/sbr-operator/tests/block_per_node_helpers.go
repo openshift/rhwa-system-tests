@@ -78,10 +78,8 @@ func (test *bpnFixture) waitForReadyReplacementAndHealthyStorage(original *corev
 				return fmt.Errorf("replacement must restore False storage health")
 			}
 
-			if test.assignedProbe != nil {
-				if err := test.checkReplacementAssignment(ctx, test.assignedProbe); err != nil {
-					return err
-				}
+			if err := test.checkReplacementAssignment(ctx, test.assignedProbe); err != nil {
+				return err
 			}
 			if originalWriter != nil {
 				_, claim, claimErr := test.resolveWriter(ctx, 0)

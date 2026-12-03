@@ -37,10 +37,6 @@ const (
 
 	// FeatureBlockPerNode marks BlockPerNode tests.
 	FeatureBlockPerNode = "feature:block-per-node"
-	// BPNProbe selects the opt-in checks for BlockPerNode devices.
-	BPNProbe = "bpn-probe"
-	// BPNWatcher selects the controlled watcher component case.
-	BPNWatcher = "bpn-watcher"
 
 	// FrequencyPresubmit marks tests that run in presubmit jobs.
 	FrequencyPresubmit = "frequency:presubmit"

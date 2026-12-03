@@ -25,10 +25,6 @@ const (
 	BPNBaseline        = 60 * time.Second
 	BPNObserverStart   = 60 * time.Second
 	BPNPoll            = 5 * time.Second
-	BPNWatcherPoll     = time.Second
-	BPNWatcherControl  = 30 * time.Second
-	BPNWatcherChange   = 120 * time.Second
-	BPNWatcherExpiry   = 12 * time.Second
 	BPNAPICall         = 10 * time.Second
 	BPNHostCall        = 15 * time.Second
 	BPNFaultReady      = 60 * time.Second

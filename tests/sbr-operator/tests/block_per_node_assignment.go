@@ -16,12 +16,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-const bpnHeartbeatGroup = "sbr.medik8s.io/heartbeat-group"
-
 const (
-	bpnAssignmentAnnotation         = "sbr.medik8s.io/heartbeat-assignment"
-	bpnConfigurationOwnerAnnotation = "sbr.medik8s.io/configuration-owner"
-	bpnStorageOrderAnnotation       = "sbr.medik8s.io/storage-order"
+	bpnHeartbeatGroup       = "sbr.medik8s.io/heartbeat-group"
+	bpnAssignmentAnnotation = "sbr.medik8s.io/heartbeat-assignment"
 )
 
 type bpnHeartbeatAssignment struct {
@@ -157,15 +154,7 @@ func bpnCheckReplacementProbe(previous, current *bpnWatcherProbe) error {
 
 func bpnWatcherTransition(samples []helpers.RecorderObservation[*corev1.Node], assignment bpnHeartbeatAssignment,
 	status corev1.ConditionStatus, reason string, from, deadline time.Time,
-) (time.Time, error) {
-	sample, err := bpnWatcherTransitionEvent(samples, assignment, status, reason, from, deadline)
-
-	return sample.At, err
-}
-
-func bpnWatcherTransitionEvent(samples []helpers.RecorderObservation[*corev1.Node], assignment bpnHeartbeatAssignment,
-	status corev1.ConditionStatus, reason string, from, deadline time.Time,
-) (helpers.RecorderObservation[*corev1.Node], error) {
+) error {
 	previousStatus := corev1.ConditionStatus("")
 	previousReason := ""
 	for _, sample := range samples {
@@ -184,14 +173,14 @@ func bpnWatcherTransitionEvent(samples []helpers.RecorderObservation[*corev1.Nod
 				continue
 			}
 			if err := bpnAssignmentMatches(sample.Object, assignment); err != nil {
-				return helpers.RecorderObservation[*corev1.Node]{}, bpnPermanentError{err}
+				return bpnPermanentError{err}
 			}
 
-			return sample, nil
+			return nil
 		}
 	}
 
-	return helpers.RecorderObservation[*corev1.Node]{}, fmt.Errorf(
+	return fmt.Errorf(
 		"no new watcher %s/%s event in the original interval", status, reason,
 	)
 }

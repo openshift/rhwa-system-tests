@@ -284,10 +284,9 @@ func (test *bpnFixture) waitForRecordedStorageUnhealthy(from time.Time) time.Tim
 			if test.assignedProbe == nil {
 				return bpnPermanentError{fmt.Errorf("the watcher health assertion requires a saved assignment")}
 			}
-			_, err = bpnWatcherTransition(observations, test.assignedProbe.assignment, corev1.ConditionTrue,
-				"HeartbeatTimeout", from, deadline)
 
-			return err
+			return bpnWatcherTransition(observations, test.assignedProbe.assignment, corev1.ConditionTrue,
+				"HeartbeatTimeout", from, deadline)
 		})
 	AddReportEntry("bpn-crash-unhealthy", map[string]interface{}{
 		"node": node.initial.Name, "nodeUID": node.initial.UID, "crashDispatchedAt": from, "unhealthyObservedAt": observedAt,
