@@ -23,6 +23,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestBPNWorkloadDigestRequiresSHA256Hex(t *testing.T) {
@@ -34,6 +35,25 @@ func TestBPNWorkloadDigestRequiresSHA256Hex(t *testing.T) {
 	}
 	if !bpnValidImageDigest("sha256:" + strings.Repeat("a", 64)) {
 		t.Fatal("valid image digest was rejected")
+	}
+}
+
+func TestBPNConfigurationRetirementKeepsDeletionPending(t *testing.T) {
+	config := buildSBRC("test-config", nil)
+	config.SetUID("config-uid")
+	config.SetFinalizers([]string{"test.example/retirement"})
+	err := unstructured.SetNestedStringSlice(config.Object, []string{"worker-a"},
+		"status", "retirement", "outstandingChecks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalClient := APIClient
+	APIClient = &clients.Settings{Client: clientfake.NewClientBuilder().WithObjects(config.DeepCopy()).Build()}
+	t.Cleanup(func() { APIClient = originalClient })
+	fixture := &bpnFixture{config: config}
+	err = fixture.deleteFixture(t.Context(), config)
+	if err == nil || !strings.Contains(err.Error(), "config-uid") || !strings.Contains(err.Error(), "worker-a") {
+		t.Fatalf("normal deletion must report the pending configuration and outstanding check: %v", err)
 	}
 }
 
@@ -278,6 +298,46 @@ func TestBPNRestorationAllowsOnlyConfirmedTargetReboot(t *testing.T) {
 	})
 	if err := fixture.checkRestorationBoots(); err == nil {
 		t.Fatal("a second target reboot must fail restoration")
+	}
+}
+
+func TestBPNRestorationAllowsAdditionalTargetBootsOnlyAfterFirstObservedChange(t *testing.T) {
+	baseline := time.Now().Add(-time.Minute)
+	for _, changes := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("%d changes", changes), func(t *testing.T) {
+			fixture := &bpnFixture{baseline: baseline, allowAdditionalTargetBoots: true}
+			for index := range 3 {
+				fixture.nodes = append(fixture.nodes, &bpnNode{
+					initial: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("worker-%d", index)}},
+					boot:    "original",
+				})
+			}
+			if fixture.additionalTargetBootsAllowed(0) {
+				t.Fatal("zero verified changes must not permit additional boots")
+			}
+			for change := range changes {
+				observedAt := baseline.Add(time.Duration(change+1) * time.Second)
+				fixture.samples = append(fixture.samples, bpnBootSample{
+					At: observedAt, Node: "worker-0", ID: fmt.Sprintf("changed-%d", change),
+				})
+				if change == 0 {
+					fixture.nodes[0].boot = "changed-0"
+					fixture.nodes[0].rebootObservedAt = observedAt
+				}
+			}
+			if err := fixture.checkRestorationBoots(); err != nil {
+				t.Fatalf("restoration rejected %d target changes: %v", changes, err)
+			}
+			if err := fixture.checkRecordedBootIDsUnchanged(baseline); err != nil {
+				t.Fatalf("the baseline comparison rejected %d target changes: %v", changes, err)
+			}
+			fixture.samples = append(fixture.samples, bpnBootSample{
+				At: baseline.Add(3 * time.Second), Node: "worker-1", ID: "peer-reboot",
+			})
+			if err := fixture.checkRestorationBoots(); err == nil {
+				t.Fatal("a peer reboot must fail restoration")
+			}
+		})
 	}
 }
 
@@ -529,52 +589,39 @@ func TestBPNFixturePhaseWaitsForOwnedOperands(t *testing.T) {
 	}
 }
 
-func TestBPNRecoveryRequiresReadyOperandsOnEachWorker(t *testing.T) {
+func TestBPNRecoveryRequiresReadyAgentOnEachWorker(t *testing.T) {
 	agent := bpnNewReadyOperandPod(sbrparams.AgentContainerName)
-	reporter := bpnNewReadyOperandPod("sbr-boot-reporter")
-	running := map[string]bool{"current-" + sbrparams.AgentContainerName: true, "current-sbr-boot-reporter": true}
+	running := map[string]bool{"current-" + sbrparams.AgentContainerName: true}
 	for _, test := range []struct {
 		name   string
-		pod    corev1.Pod
 		change func(*corev1.Pod)
 	}{
-		{name: "missing agent", pod: agent, change: func(pod *corev1.Pod) { pod.Spec.Containers = nil }},
-		{name: "missing reporter", pod: reporter, change: func(pod *corev1.Pod) { pod.Spec.Containers = nil }},
-		{name: "unready agent", pod: agent, change: func(pod *corev1.Pod) { pod.Status.ContainerStatuses[0].Ready = false }},
-		{name: "unready reporter", pod: reporter, change: func(pod *corev1.Pod) {
+		{name: "missing agent", change: func(pod *corev1.Pod) { pod.Spec.Containers = nil }},
+		{name: "unready agent", change: func(pod *corev1.Pod) { pod.Status.ContainerStatuses[0].Ready = false }},
+		{name: "unready Pod", change: func(pod *corev1.Pod) {
 			pod.Status.Conditions[0].Status = corev1.ConditionFalse
 		}},
-		{name: "terminating agent", pod: agent, change: func(pod *corev1.Pod) {
+		{name: "stopped agent", change: func(pod *corev1.Pod) { pod.Status.ContainerStatuses[0].State.Running = nil }},
+		{name: "terminating agent", change: func(pod *corev1.Pod) {
 			now := metav1.Now()
 			pod.DeletionTimestamp = &now
 		}},
-		{name: "terminating reporter", pod: reporter, change: func(pod *corev1.Pod) {
-			now := metav1.Now()
-			pod.DeletionTimestamp = &now
-		}},
-		{name: "stale agent container", pod: agent, change: func(pod *corev1.Pod) {
+		{name: "stale agent container", change: func(pod *corev1.Pod) {
 			pod.Status.ContainerStatuses[0].ContainerID = "cri-o://prior-agent"
 		}},
-		{name: "stale reporter container", pod: reporter, change: func(pod *corev1.Pod) {
-			pod.Status.ContainerStatuses[0].ContainerID = "cri-o://prior-reporter"
-		}},
-		{name: "different configuration", pod: agent, change: func(pod *corev1.Pod) { pod.Labels["sbrconfig"] = "other" }},
-		{name: "different worker", pod: reporter, change: func(pod *corev1.Pod) { pod.Spec.NodeName = "worker-0" }},
+		{name: "different configuration", change: func(pod *corev1.Pod) { pod.Labels["sbrconfig"] = "other" }},
+		{name: "different worker", change: func(pod *corev1.Pod) { pod.Spec.NodeName = "worker-0" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			pods := []corev1.Pod{*agent.DeepCopy(), *reporter.DeepCopy()}
-			for index := range pods {
-				if pods[index].Name == test.pod.Name {
-					test.change(&pods[index])
-				}
-			}
-			if err := bpnCheckNodeOperands(pods, "owned", "worker-4", running, false); err == nil {
-				t.Fatal("invalid operand status passed recovery")
+			pod := agent.DeepCopy()
+			test.change(pod)
+			if err := bpnCheckNodeOperands([]corev1.Pod{*pod}, "owned", "worker-4", running, false); err == nil {
+				t.Fatal("invalid agent state passed recovery")
 			}
 		})
 	}
-	if err := bpnCheckNodeOperands([]corev1.Pod{agent, reporter}, "owned", "worker-4", running, false); err != nil {
-		t.Fatal(err)
+	if err := bpnCheckNodeOperands([]corev1.Pod{agent}, "owned", "worker-4", running, false); err != nil {
+		t.Fatalf("the Ready agent must pass without a reporter: %v", err)
 	}
 }
 
@@ -653,6 +700,42 @@ func TestBPNRecoveryChecksFifthWorkersNodeState(t *testing.T) {
 	}
 }
 
+func TestBPNRecoveryComparesCurrentTargetHostAndNodeBoots(t *testing.T) {
+	fixture, nodes := bpnUseFakeAPIWithTestLabeledNodes(t)
+	fixture.allowAdditionalTargetBoots = true
+	fixture.nodes[0].boot = "first-reboot"
+	fixture.nodes[0].rebootObservedAt = time.Now()
+	fixture.nodes[1].boot = "peer-original"
+	target := nodes.nodes[fixture.nodes[0].initial.Name]
+	peer := nodes.nodes[fixture.nodes[1].initial.Name]
+	target.Status.NodeInfo.BootID = "second-reboot"
+	peer.Status.NodeInfo.BootID = "peer-original"
+	for _, test := range []struct {
+		name  string
+		index int
+		boot  string
+		valid bool
+	}{
+		{name: "second target reboot", boot: "second-reboot", valid: true},
+		{name: "stale target host", boot: "first-reboot"},
+		{name: "unreported target reboot", boot: "third-reboot"},
+		{name: "missing target host boot"},
+		{name: "unchanged peer", index: 1, boot: "peer-original", valid: true},
+		{name: "peer reboot", index: 1, boot: "peer-reboot"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := fixture.checkCurrentHostBoot(t.Context(), test.index, test.boot)
+			if (err == nil) != test.valid {
+				t.Fatalf("current host comparison returned %v, expected valid=%t", err, test.valid)
+			}
+		})
+	}
+	fixture.nodes[0].rebootObservedAt = time.Time{}
+	if err := fixture.checkCurrentHostBoot(t.Context(), 0, "second-reboot"); err == nil {
+		t.Fatal("the target cannot change its expected boot before the first verified reboot")
+	}
+}
+
 func TestBPNRecoveryRejectsAPISuccessAfterDeadline(t *testing.T) {
 	node := bpnNewReadyLinuxWorker("worker-a")
 	node.Status.NodeInfo.BootID = "expected"
@@ -680,25 +763,18 @@ func TestBPNRecoveryRejectsAPISuccessAfterDeadline(t *testing.T) {
 
 func TestBPNPartialRecoveryAcceptsRunningTargetAgentWithUnhealthyStorage(t *testing.T) {
 	agent := bpnNewReadyOperandPod(sbrparams.AgentContainerName)
-	reporter := bpnNewReadyOperandPod("sbr-boot-reporter")
 	agent.Status.Conditions[0].Status = corev1.ConditionFalse
 	agent.Status.ContainerStatuses[0].Ready = false
 	running := map[string]bool{
-		agent.Status.ContainerStatuses[0].ContainerID[len("cri-o://"):]:    true,
-		reporter.Status.ContainerStatuses[0].ContainerID[len("cri-o://"):]: true,
+		agent.Status.ContainerStatuses[0].ContainerID[len("cri-o://"):]: true,
 	}
-	pods := []corev1.Pod{agent, reporter}
+	pods := []corev1.Pod{agent}
 	if err := bpnCheckNodeOperands(pods, "owned", "worker-4", running, true); err != nil {
 		t.Fatalf("running target agent must pass partial recovery: %v", err)
 	}
 	if err := bpnCheckNodeOperands(pods, "owned", "worker-4", running, false); err == nil {
 		t.Fatal("unready target agent must fail full recovery")
 	}
-	pods[1].Status.ContainerStatuses[0].Ready = false
-	if err := bpnCheckNodeOperands(pods, "owned", "worker-4", running, true); err == nil {
-		t.Fatal("unready target reporter must fail partial recovery")
-	}
-	pods[1].Status.ContainerStatuses[0].Ready = true
 	for _, id := range []string{"cri-o://prior-agent", ""} {
 		pods[0].Status.ContainerStatuses[0].ContainerID = id
 		if err := bpnCheckNodeOperands(pods, "owned", "worker-4", running, true); err == nil {

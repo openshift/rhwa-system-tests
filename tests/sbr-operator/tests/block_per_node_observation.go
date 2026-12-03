@@ -272,14 +272,21 @@ func (test *bpnFixture) waitForRecordedStorageUnhealthy(from time.Time) time.Tim
 	node := test.nodes[0]
 	deadline := from.Add(sbrparams.BPNHealthChange)
 	var observedAt time.Time
-	reason := "The target must report SBRStorageUnhealthy=True after the crash within HEALTH_CHANGE"
+	reason := "The watcher must report SBRStorageUnhealthy=True with HeartbeatTimeout after the crash within HEALTH_CHANGE"
 	test.waitForAPICheck(bpnReplayWait(deadline), reason,
 		func(_ context.Context) error {
+			observations := node.recorder.Snapshot().Observations
 			var err error
-			observedAt, err = bpnRecordedStorageUnhealthyAt(node.recorder.Snapshot().Observations,
-				node.initial.UID, from, deadline)
+			observedAt, err = bpnRecordedStorageUnhealthyAt(observations, node.initial.UID, from, deadline)
+			if err != nil {
+				return err
+			}
+			if test.assignedProbe == nil {
+				return bpnPermanentError{fmt.Errorf("the watcher health assertion requires a saved assignment")}
+			}
 
-			return err
+			return bpnWatcherTransition(observations, test.assignedProbe.assignment, corev1.ConditionTrue,
+				"HeartbeatTimeout", from, deadline)
 		})
 	AddReportEntry("bpn-crash-unhealthy", map[string]interface{}{
 		"node": node.initial.Name, "nodeUID": node.initial.UID, "crashDispatchedAt": from, "unhealthyObservedAt": observedAt,
@@ -326,32 +333,14 @@ func (test *bpnFixture) checkRecordedBootIDsUnchanged(from time.Time, indices ..
 	samples := append([]bpnBootSample(nil), test.samples...)
 	test.mu.Unlock()
 	for _, index := range indices {
+		if test.additionalTargetBootsAllowed(index) {
+			continue
+		}
 		node := test.nodes[index]
 		for _, sample := range samples {
 			if sample.Node == node.initial.Name && !sample.At.Before(from) && sample.ID != "" && sample.ID != node.boot {
 				return fmt.Errorf("node %s rebooted at %s: %s differs from %s", sample.Node, sample.At, sample.ID, node.boot)
 			}
-		}
-	}
-
-	return nil
-}
-
-func (test *bpnFixture) checkRecordedTargetBootChange(from time.Time, originalBoot string) error {
-	test.mu.Lock()
-	defer test.mu.Unlock()
-
-	return bpnCheckTargetBootChange(test.samples, test.nodes[0], from, originalBoot)
-}
-
-func bpnCheckTargetBootChange(samples []bpnBootSample, node *bpnNode, from time.Time, originalBoot string) error {
-	for _, sample := range samples {
-		if sample.Node != node.initial.Name || sample.At.Before(from) || sample.ID == "" {
-			continue
-		}
-		// An SSH read of the original boot can finish after the first read of the new boot.
-		if sample.ID != originalBoot && sample.ID != node.boot {
-			return fmt.Errorf("node %s reported an extra boot ID %s at %s", sample.Node, sample.ID, sample.At)
 		}
 	}
 
@@ -371,8 +360,12 @@ func (test *bpnFixture) assertCurrentHostBootIDsMatch(indices ...int) {
 
 			return err
 		})).To(Succeed(), "Node %s must retain its original UID", node.initial.Name)
+		if test.additionalTargetBootsAllowed(index) {
+			continue
+		}
 		current, err := node.host.BootID(test.ctx, sbrparams.BPNHostCall)
 		Expect(err).NotTo(HaveOccurred(), "INCONCLUSIVE: Node %s needs a final actual boot ID", node.initial.Name)
+		Expect(current).NotTo(BeEmpty(), "Node %s must report its current host boot ID", node.initial.Name)
 		Expect(current).To(Equal(node.boot), "Node %s must retain boot ID %s", node.initial.Name, node.boot)
 	}
 }
@@ -446,8 +439,8 @@ func (test *bpnFixture) checkRecordedRestrictions(
 				if err != nil {
 					return err
 				}
-				if owner.Execution.RequestUID == expectedUID {
-					return fmt.Errorf("node %s selected unauthorized CR UID %s for execution",
+				if owner.CordonOwnerUID == expectedUID || owner.OOSOwnerUID == expectedUID {
+					return fmt.Errorf("node %s retains a restriction owner for unauthorized CR UID %s",
 						node.initial.Name, expectedUID)
 				}
 			}
@@ -458,6 +451,9 @@ func (test *bpnFixture) checkRecordedRestrictions(
 }
 
 func bpnCheckObservedRestrictions(initial, current *corev1.Node, allowRejoin bool) error {
+	if !bpnSameTaints(bpnPeerTaints(current), bpnPeerTaints(initial)) {
+		return fmt.Errorf("node %s changed its peer cordon taints", current.Name)
+	}
 	if bpnOutOfService(current) != bpnOutOfService(initial) {
 		return fmt.Errorf("node %s changed OutOfService", current.Name)
 	}
@@ -552,66 +548,35 @@ func (test *bpnFixture) waitForTargetHostBootIDChange(from time.Time) (string, t
 }
 
 type bpnOwner struct {
-	Version   int       `json:"version"`
-	NodeUID   types.UID `json:"nodeUID"`
-	Execution struct {
-		RequestUID types.UID `json:"requestUID"`
-		Phase      string    `json:"phase"`
-	} `json:"execution"`
-	Budget struct {
-		Phase string `json:"phase"`
-	} `json:"budget"`
+	CordonOwnerUID types.UID `json:"cordonOwnerUID,omitempty"`
+	OOSOwnerUID    types.UID `json:"oosOwnerUID,omitempty"`
 }
 
 func bpnParseRemediationOwnerAnnotation(node *corev1.Node) (bpnOwner, error) {
 	var owner bpnOwner
 	value := node.Annotations[bpnOwnerAnnotation]
 	if value == "" {
-		return owner, fmt.Errorf("node %s must expose %s", node.Name, bpnOwnerAnnotation)
+		return owner, nil
 	}
 	if err := json.Unmarshal([]byte(value), &owner); err != nil {
-		return owner, err
+		return owner, fmt.Errorf("node %s has invalid %s: %w", node.Name, bpnOwnerAnnotation, err)
 	}
-	if owner.Version != 1 || owner.NodeUID != node.UID {
-		return owner, fmt.Errorf("node %s has invalid public owner identity", node.Name)
+	if strings.TrimSpace(value) == "null" {
+		return owner, fmt.Errorf("node %s requires an object in %s", node.Name, bpnOwnerAnnotation)
 	}
 
 	return owner, nil
 }
 
-func (test *bpnFixture) requireKnownHistoryAndObserveRecovery() {
-	GinkgoHelper()
-	var owner bpnOwner
-	prior, priorErr := bpnParseRemediationOwnerAnnotation(test.nodes[0].initial)
-	reason := "The feature must expose known public autonomous history"
-	test.waitForAPICheck(sbrparams.BPNBaseline, reason, func(ctx context.Context) error {
-		node, err := test.getNode(ctx, 0)
-		if err != nil {
-			return err
+func bpnPeerTaints(node *corev1.Node) []corev1.Taint {
+	var result []corev1.Taint
+	for _, taint := range node.Spec.Taints {
+		if taint.Key == "sbr.medik8s.io/peer-cordon" {
+			result = append(result, taint)
 		}
-		owner, err = bpnParseRemediationOwnerAnnotation(node)
-		if err != nil {
-			return err
-		}
-		if owner.Budget.Phase == "Known" ||
-			(owner.Budget.Phase == "Unknown" && priorErr == nil && prior.Budget.Phase == "Unknown") {
-			return nil
-		}
+	}
 
-		return fmt.Errorf("the feature must initialize known autonomous history, observed %q", owner.Budget.Phase)
-	})
-	if owner.Budget.Phase == "Unknown" {
-		if priorErr == nil && prior.Budget.Phase == "Unknown" {
-			Skip("BLOCKED: pre-existing autonomous history is Unknown. Preserve its records")
-		}
-	}
-	Expect(owner.Budget.Phase).To(Equal("Known"), "The feature must initialize known autonomous history")
-	duration := test.recoveryPeriod + sbrparams.BPNRearmSettle
-	if test.baseline.IsZero() {
-		test.observeAndRecordHealthyBaseline(duration)
-	} else {
-		test.observeHealthyWithoutRequests(duration)
-	}
+	return result
 }
 
 func (test *bpnFixture) createUnauthorizedTargetSBRCR(copyNHCOwner bool) (*unstructured.Unstructured, time.Time) {
@@ -653,12 +618,13 @@ func (test *bpnFixture) observeUnauthorizedRequestWithoutRemediation(
 }
 
 func bpnCheckUnauthorizedRequest(request *unstructured.Unstructured) error {
-	phase, _, _ := unstructured.NestedString(request.Object, "status", "executionPhase")
-	_, offered, _ := unstructured.NestedFieldNoCopy(request.Object, "status", "offeredAt")
-	_, deadline, _ := unstructured.NestedFieldNoCopy(request.Object, "status", "rebootDeadline")
-	applied, _, _ := unstructured.NestedBool(request.Object, "status", "cleanup", "outOfServiceApplied")
-	if phase != "" || offered || deadline || applied || bpnCondition(request, "FencingInProgress", "True") ||
-		bpnCondition(request, "FencingSucceeded", "True") || bpnCondition(request, "Succeeded", "True") {
+	confirmation, _, err := unstructured.NestedString(request.Object, "status", "oosConfirmedAt")
+	if err != nil {
+		return err
+	}
+	if confirmation != "" || bpnConditionTrue(request, "Accepted") ||
+		bpnConditionTrue(request, "FencingInProgress") ||
+		bpnConditionTrue(request, "FencingSucceeded") || bpnConditionTrue(request, "Succeeded") {
 		return fmt.Errorf("unauthorized CR UID %s started or completed remediation", request.GetUID())
 	}
 
@@ -810,19 +776,19 @@ func bpnCreationRejected(err error) bool {
 		apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) || apierrors.IsMethodNotSupported(err)
 }
 
-func (test *bpnFixture) getAndCheckSBRCR(
+func (test *bpnFixture) checkLiveRequestIdentity(
 	ctx context.Context, expected *unstructured.Unstructured,
-) (*unstructured.Unstructured, error) {
+) error {
 	current, err := bpnResource("storagebasedremediations").Get(ctx, expected.GetName(), metav1.GetOptions{})
-	if err == nil {
-		err = bpnRequestIdentity(current, expected, test.nodes[0].initial)
+	if err != nil {
+		return err
 	}
 
-	return current, err
+	return bpnRequestIdentity(current, expected, test.nodes[0].initial)
 }
 
-func bpnCondition(object *unstructured.Unstructured, name, status string) bool {
-	_, found := bpnConditionReason(object, name, status)
+func bpnConditionTrue(object *unstructured.Unstructured, name string) bool {
+	_, found := bpnConditionReason(object, name, "True")
 
 	return found
 }
@@ -842,24 +808,16 @@ func bpnConditionReason(object *unstructured.Unstructured, name, status string) 
 }
 
 func bpnCleanupTimes(object *unstructured.Unstructured) (time.Time, time.Time, error) {
-	start, _, _ := unstructured.NestedString(object.Object, "status", "cleanup", "startedAt")
-	deadline, _, _ := unstructured.NestedString(object.Object, "status", "cleanup", "deadline")
-	startedAt, err := time.Parse(time.RFC3339Nano, start)
+	value, _, err := unstructured.NestedString(object.Object, "status", "oosConfirmedAt")
 	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("CR cleanup.startedAt must exist: %w", err)
+		return time.Time{}, time.Time{}, err
 	}
-	if startedAt.IsZero() {
-		return time.Time{}, time.Time{}, fmt.Errorf("CR cleanup.startedAt must not be zero")
-	}
-	endsAt, err := time.Parse(time.RFC3339Nano, deadline)
-	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("CR cleanup.deadline must exist: %w", err)
-	}
-	if !endsAt.Equal(startedAt.Add(sbrparams.BPNCleanupPeriod)) {
-		return time.Time{}, time.Time{}, fmt.Errorf("cleanup deadline must equal start plus 300s")
+	confirmedAt, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || confirmedAt.IsZero() {
+		return time.Time{}, time.Time{}, fmt.Errorf("CR status.oosConfirmedAt must contain a nonzero timestamp")
 	}
 
-	return startedAt, endsAt, nil
+	return confirmedAt, confirmedAt.Add(sbrparams.BPNCleanupPeriod), nil
 }
 
 func bpnRequestIdentity(current, expected *unstructured.Unstructured, node *corev1.Node) error {
@@ -878,49 +836,20 @@ func bpnRequestIdentity(current, expected *unstructured.Unstructured, node *core
 	return nil
 }
 
-func bpnCheckSBRSuccessAndCleanupResult(object *unstructured.Unstructured) error {
-	if err := bpnCheckOOSPolicySuccess(object); err != nil {
-		return err
-	}
-	phase, _, err := unstructured.NestedString(object.Object, "status", "cleanup", "phase")
-	if err != nil || (phase != "Completed" && phase != "Incomplete" && phase != "Unknown") {
-		return fmt.Errorf("terminal CR cleanup.phase must be Completed, Incomplete, or Unknown, observed %q", phase)
-	}
-
-	return nil
-}
-
 type bpnCleanupEvidence struct {
-	startedAt, deadline, publishedAt time.Time
-	result                           *unstructured.Unstructured
-}
-
-func bpnStoredCleanupTime(object *unstructured.Unstructured, field string, expected time.Time, assigned *bool) error {
-	value, found, err := unstructured.NestedString(object.Object, "status", "cleanup", field)
-	if err != nil {
-		return fmt.Errorf("cleanup.%s is invalid: %w", field, err)
-	}
-	if !found || value == "" {
-		if *assigned {
-			return fmt.Errorf("stored cleanup.%s disappeared", field)
-		}
-
-		return nil
-	}
-	observed, err := time.Parse(time.RFC3339Nano, value)
-	if err != nil || !observed.Equal(expected) {
-		return fmt.Errorf("stored cleanup.%s changed from %s to %q", field, expected, value)
-	}
-	*assigned = true
-
-	return nil
+	startedAt, deadline, publishedAt, taintAt, taintObservedAt time.Time
+	taintProtocol                                              bool
+	result                                                     *unstructured.Unstructured
 }
 
 func bpnCleanupHistory(
 	samples []helpers.RecorderObservation[*unstructured.Unstructured], request *unstructured.Unstructured,
 	node *corev1.Node, evidence bpnCleanupEvidence,
 ) error {
-	var startAssigned, deadlineAssigned bool
+	var confirmed bool
+	savedIdentity := map[string]string{}
+	var acceptedReason, terminalReason string
+	var acceptedAt time.Time
 	for _, sample := range samples {
 		if sample.UID != request.GetUID() {
 			continue
@@ -928,31 +857,39 @@ func bpnCleanupHistory(
 		if err := bpnRequestIdentity(sample.Object, request, node); err != nil {
 			return err
 		}
+		if err := bpnStoredRequestIdentity(sample.Object, savedIdentity); err != nil {
+			return err
+		}
 		if sample.EventType == watch.Deleted {
 			if sample.At.Before(evidence.publishedAt) {
-				return fmt.Errorf("SBR CR disappeared before policy success")
+				return fmt.Errorf("CR disappeared before OOS confirmation")
 			}
 
 			continue
 		}
-		if err := bpnStoredCleanupTime(sample.Object, "startedAt", evidence.startedAt, &startAssigned); err != nil {
+		if err := bpnStoredAcceptance(sample.Object, &acceptedReason, &acceptedAt); err != nil {
 			return err
 		}
-		if err := bpnStoredCleanupTime(sample.Object, "deadline", evidence.deadline, &deadlineAssigned); err != nil {
+		if err := bpnStoredOOSConfirmation(sample.Object, evidence.startedAt, &confirmed); err != nil {
 			return err
 		}
-	}
-
-	return nil
-}
-
-func bpnRetainedCleanupResult(object *unstructured.Unstructured, observedAt, deadline time.Time) error {
-	phase, _, _ := unstructured.NestedString(object.Object, "status", "cleanup", "phase")
-	if phase == "Completed" {
-		return fmt.Errorf("cleanup must remain Incomplete or Unknown while the original Pod remains")
-	}
-	if (phase == "Incomplete" || phase == "Unknown") && observedAt.Before(deadline) {
-		return fmt.Errorf("the cleanup observation ended before its deadline with a retained Pod")
+		if !bpnHasTerminalReport(sample.Object) && terminalReason == "" {
+			continue
+		}
+		reason, err := bpnCheckOOSPolicySuccess(sample.Object)
+		if err != nil {
+			return err
+		}
+		if sample.At.Before(evidence.startedAt) {
+			return fmt.Errorf("INCONCLUSIVE: terminal observation precedes the saved OOS confirmation time")
+		}
+		if reason == bpnWaitCompletedReason && sample.At.Before(evidence.deadline) {
+			return fmt.Errorf("CR reported %s before OOS confirmation plus 300s", reason)
+		}
+		if terminalReason != "" && reason != terminalReason {
+			return fmt.Errorf("CR changed its terminal reason from %s to %s", terminalReason, reason)
+		}
+		terminalReason = reason
 	}
 
 	return nil
@@ -1017,10 +954,15 @@ func (test *bpnFixture) observeNoRebootWithoutRequests() {
 }
 
 func (test *bpnFixture) observeHealthyWithoutRequests(duration time.Duration) {
+	test.beginWriterObservation()
 	from := time.Now()
 	negativeFrom := test.negativeObservationStart(from)
 	test.observeInterval(duration, negativeFrom, func() error {
 		if err := test.checkBootsWithoutRequests(from, negativeFrom); err != nil {
+			return err
+		}
+
+		if err := test.checkWriterProgress(); err != nil {
 			return err
 		}
 
@@ -1061,20 +1003,6 @@ func (test *bpnFixture) observeInterval(duration time.Duration, replayFrom time.
 		test.waitForCompleteAPIHistory(replayFrom, through, false)
 	}
 	Expect(check()).To(Succeed(), "Replayed observations must satisfy the complete negative interval")
-}
-
-func bpnRetainedCleanupHistory(samples []helpers.RecorderObservation[*unstructured.Unstructured],
-	request *unstructured.Unstructured, deadline time.Time,
-) error {
-	for _, sample := range samples {
-		if sample.UID == request.GetUID() {
-			if err := bpnRetainedCleanupResult(sample.Object, sample.At, deadline); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
 }
 
 func (test *bpnFixture) assertPeerHostBootIDsUnchanged() {
@@ -1159,4 +1087,63 @@ func bpnStorageObservationDeadline(faults map[int]sbrutils.BlockFaultEvidence, i
 	}
 
 	return last.Add(sbrparams.BPNNoReboot), nil
+}
+
+func bpnStoredRequestIdentity(request *unstructured.Unstructured, saved map[string]string) error {
+	for _, field := range []string{"nodeUID", "configUID", "beforeBootID"} {
+		value, found, err := unstructured.NestedString(request.Object, "status", field)
+		if err != nil {
+			return err
+		}
+		if previous := saved[field]; previous != "" && (!found || value != previous) {
+			return fmt.Errorf("CR status.%s changed or disappeared", field)
+		}
+		if found && value != "" {
+			saved[field] = value
+		}
+	}
+
+	return nil
+}
+
+func bpnStoredAcceptance(request *unstructured.Unstructured, savedReason *string, savedAt *time.Time) error {
+	if !bpnConditionTrue(request, "Accepted") {
+		if !savedAt.IsZero() {
+			return fmt.Errorf("CR first acceptance disappeared")
+		}
+
+		return nil
+	}
+	reason, acceptedAt, err := bpnAcceptance(request)
+	if err != nil {
+		return err
+	}
+	if !savedAt.IsZero() && (reason != *savedReason || !acceptedAt.Equal(*savedAt)) {
+		return fmt.Errorf("CR first acceptance changed")
+	}
+	*savedReason = reason
+	*savedAt = acceptedAt
+
+	return nil
+}
+
+func bpnStoredOOSConfirmation(request *unstructured.Unstructured, expected time.Time, assigned *bool) error {
+	value, found, err := unstructured.NestedString(request.Object, "status", "oosConfirmedAt")
+	if err != nil {
+		return err
+	}
+	if !found || value == "" {
+		if *assigned {
+			return fmt.Errorf("CR status.oosConfirmedAt disappeared")
+		}
+
+		return nil
+	}
+	confirmedAt, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || !confirmedAt.Equal(expected) {
+		return fmt.Errorf("CR status.oosConfirmedAt changed")
+	}
+	*assigned = true
+
+	return nil
 }

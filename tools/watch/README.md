@@ -17,7 +17,7 @@ for the person running the test, not for the test itself.
 | Script | Watches | Written for |
 | ------ | ------- | ----------- |
 | [`snr-watch.sh`](snr-watch.sh) | Nodes (`Ready`, cordon, boot ID, taint keys), `SelfNodeRemediation` and `NodeHealthCheck` CRs, the live `minPeersForRemediation`, and the agent pods with their ages | [`rhwa-1972`](../../docs/TESTCASES/rhwa-1972.md) — suits any destructive SNR spec |
-| [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and cleanup times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
+| [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and acceptance and OOS confirmation times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
 
 ## `snr-watch.sh`
 
@@ -72,8 +72,8 @@ Set `SBR_WATCH_NS` to select another namespace. The default is `openshift-worklo
 | Block | Shows |
 |---|---|
 | Nodes | Name, full UID, Ready, cordon, full API boot ID, `SBRStorageUnhealthy`, `SBRRejoinPending`, `sbr.medik8s.io/rejoin-cordon`, and taint key/value/effect |
-| SBR requests | Namespace/name, full UID, target, all conditions, cleanup phase, start, and deadline |
-| Agent and reporter Pods | All namespace Pods with full UIDs, Nodes, phases, container readiness, and restart counts |
+| SBR requests | Namespace/name, full UID, target, all conditions, acceptance time, and first OOS confirmation time |
+| Namespace Pods | All namespace Pods with full UIDs, Nodes, phases, container readiness, and restart counts |
 
 Record the initial boot IDs before the case. A no-reboot interval must preserve the relevant host boot IDs.
 A requested reboot changes the target boot ID. An agent replacement changes its Pod UID.

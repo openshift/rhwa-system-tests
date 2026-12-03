@@ -23,7 +23,7 @@ var _ = Describe("SBR BlockPerNode boot unit", Serial,
 				By("Enable the boot service. Pause NHC and check the worker baseline.")
 				test.prepareNodesAndCreateSBRConfig()
 				test.createPausedNHCAndSBRTemplate()
-				test.waitForAgentReporterAndStorageReadiness()
+				test.waitForAgentAndStorageReadiness()
 				test.requireInstalledBootUnit()
 				test.requireKnownHistoryAndObserveRecovery()
 
@@ -83,7 +83,7 @@ var _ = Describe("SBR BlockPerNode boot unit", Serial,
 				By("Enable the boot service. Pause NHC and confirm the original Pod runs on the target.")
 				test.prepareNodesAndCreateSBRConfig()
 				test.createPausedNHCAndSBRTemplate()
-				test.waitForAgentReporterAndStorageReadiness()
+				test.waitForAgentAndStorageReadiness()
 				test.requireInstalledBootUnit()
 				test.createNamespaceAndWaitForPinnedWorkloadPod()
 				test.requireKnownHistoryAndObserveRecovery()

@@ -59,7 +59,8 @@ func bpnRequestedBootEvidence(
 		if err != nil || (before != "" && before != originalBoot) {
 			return time.Time{}, bpnPermanentError{bpnCheckOriginalRequestBoot(sample.Object, originalBoot)}
 		}
-		if bpnHasVerifiedBootEvidence(sample.Object, observedBoot) {
+		if before == originalBoot && observedBoot != "" && observedBoot != originalBoot &&
+			bpnConditionTrue(sample.Object, "Accepted") {
 			nodeUID, _, err := unstructured.NestedString(sample.Object.Object, "status", "nodeUID")
 			if err != nil || nodeUID != string(node.UID) {
 				return time.Time{}, bpnPermanentError{fmt.Errorf("CR %s boot evidence must name Node UID %s",
@@ -70,7 +71,7 @@ func bpnRequestedBootEvidence(
 		}
 	}
 
-	return time.Time{}, fmt.Errorf("CR %s has no verified boot observation for host boot ID %s",
+	return time.Time{}, fmt.Errorf("CR %s has no original boot evidence for changed host boot ID %s",
 		request.GetUID(), observedBoot)
 }
 
@@ -84,7 +85,7 @@ func (test *bpnFixture) waitForRequestedTargetBoot(
 	test.assertBootUnchangedBeforeRequest(originalBoot, historyFrom, requestAt)
 	deadline := observedAt.Add(sbrparams.BPNRelease)
 	var evidenceAt time.Time
-	reason := "The original CR must report verified boot evidence that matches the host"
+	reason := "The original CR must record beforeBootID for the independently observed host reboot"
 	test.waitForAPICheck(bpnReplayWait(deadline), reason, func(_ context.Context) error {
 		var err error
 		evidenceAt, err = bpnRequestedBootEvidence(test.crRecorder.Snapshot().Observations,

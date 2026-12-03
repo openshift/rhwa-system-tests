@@ -110,23 +110,14 @@ func (test *bpnFixture) waitForOriginalWorkloadEviction(evidence bpnCleanupEvide
 	GinkgoHelper()
 	Expect(test.workload).NotTo(BeNil(), "The case must create a pinned workload before remediation")
 	Expect(test.workload.UID).NotTo(BeEmpty(), "The test must retain the original workload UID")
-	deadline := evidence.startedAt.Add(sbrparams.BPNWorkloadGone)
+	deadline := evidence.taintAt.Add(sbrparams.BPNWorkloadGone)
 	test.waitForAPICheck(bpnReplayWait(deadline), "OutOfService must remove the original pinned Pod UID",
 		func(_ context.Context) error {
-			for _, sample := range test.podRecorder.Snapshot().Observations {
-				if sample.UID != test.workload.UID || sample.EventType != watch.Deleted {
-					continue
-				}
-				if sample.At.Before(evidence.startedAt) || sample.At.After(deadline) {
-					return bpnPermanentError{
-						fmt.Errorf("pod UID %s was deleted outside the OutOfService eviction interval", sample.UID),
-					}
-				}
-
-				return nil
-			}
-
-			return fmt.Errorf("pod UID %s has no recorded Delete event", test.workload.UID)
+			return bpnOriginalWorkloadEviction(
+				test.podRecorder.Snapshot().Observations, test.workload,
+				evidence,
+				deadline,
+			)
 		})
 }
 
@@ -191,12 +182,12 @@ func (test *bpnFixture) waitForNHCToDeleteSBRAndRestoreBaselineRestrictions(
 	request *unstructured.Unstructured, healthyAt time.Time,
 ) {
 	GinkgoHelper()
-	releaseBy := healthyAt.Add(sbrparams.BPNNHCHealthyDelay + sbrparams.BPNRelease)
-	test.waitForAPICheck(time.Until(releaseBy), "NHC must delete and release within 360s",
+	releaseBy := healthyAt.Add(test.nhcHealthyDelay + sbrparams.BPNRelease)
+	test.waitForAPICheck(time.Until(releaseBy), "NHC must delete the CR and the peer must release its restrictions",
 		func(ctx context.Context) error {
-			_, err := test.getAndCheckSBRCR(ctx, request)
+			err := test.checkLiveRequestIdentity(ctx, request)
 			if apierrors.IsNotFound(err) {
-				return test.checkRestoredRestrictions(ctx)
+				return test.checkReleasedRequestRestrictions(ctx, request.GetUID())
 			}
 			if err != nil {
 				return err
@@ -386,7 +377,42 @@ func (test *bpnFixture) checkNodeRestrictions(index int, current *corev1.Node) e
 		return fmt.Errorf("node %s must match the expected cordon and taints", current.Name)
 	}
 
+	for uid := range test.released {
+		if err := bpnCheckReleasedOwner(current, uid); err != nil {
+			return err
+		}
+	}
+
 	return bpnCheckClearedRejoin(current)
+}
+
+func bpnCheckReleasedOwner(node *corev1.Node, uid types.UID) error {
+	owner, err := bpnParseRemediationOwnerAnnotation(node)
+	if err != nil {
+		return err
+	}
+	if uid != "" && (owner.CordonOwnerUID == uid || owner.OOSOwnerUID == uid) {
+		return fmt.Errorf("node %s retains restriction ownership for deleted CR UID %s", node.Name, uid)
+	}
+
+	return nil
+}
+
+func (test *bpnFixture) checkReleasedRequestRestrictions(ctx context.Context, uid types.UID) error {
+	for index := range test.nodes {
+		current, err := test.getNodeForCleanup(ctx, index)
+		if err != nil {
+			return err
+		}
+		if err := test.checkNodeRestrictions(index, current); err != nil {
+			return err
+		}
+		if err := bpnCheckReleasedOwner(current, uid); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func bpnSameTaints(current, expected []corev1.Taint) bool {
@@ -544,13 +570,13 @@ func (test *bpnFixture) cleanup() {
 			return bpnCleanupPoll(sbrparams.BPNNodeReady, test.checkAllNodesReadyAndBootIDsMatch)
 		})
 	}
-	requestsReleased := test.releaseCleanupRequests(check)
-	fixturesCanBeRemoved := requestsReleased
+	fixturesCanBeRemoved := test.releaseCleanupRequests(check)
 	if test.adminAdded {
 		check("remove administrator fixtures", func() error { return test.setAdministratorCordonAndTaints(false) })
 	}
-	if test.prepared && requestsReleased {
+	if test.prepared && fixturesCanBeRemoved {
 		workersRecovered := false
+		test.resetWriterProgress()
 		check("complete worker recovery before removing SBR fixtures", func() error {
 			err := bpnCleanupPoll(sbrparams.BPNAgentReady, func(ctx context.Context) error {
 				return test.checkWorkerRecovery(ctx, corev1.ConditionFalse)
@@ -571,6 +597,34 @@ func (test *bpnFixture) cleanup() {
 		check("final restored observation", test.finalRestoredObservation)
 	}
 	completed = true
+}
+
+func (test *bpnFixture) reportDaemonSetCreationEvents() {
+	ctx, cancel := context.WithTimeout(test.ctx, sbrparams.BPNAPICall)
+	defer cancel()
+	namespace := test.config.GetNamespace()
+	sets, err := APIClient.AppsV1Interface.DaemonSets(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: bpnConfigUIDLabel + "=" + string(test.config.GetUID()),
+	})
+	if err != nil {
+		AddReportEntry("bpn-daemonset-events", err.Error())
+
+		return
+	}
+	for _, set := range sets.Items {
+		events, err := APIClient.CoreV1Interface.Events(namespace).List(ctx, metav1.ListOptions{
+			FieldSelector: "reason=FailedCreate,involvedObject.uid=" + string(set.UID),
+		})
+		if err != nil {
+			AddReportEntry("bpn-daemonset-events", err.Error())
+
+			continue
+		}
+		for _, event := range events.Items {
+			AddReportEntry("bpn-daemonset-failed-create", fmt.Sprintf("%s/%s UID %s: %s",
+				namespace, set.Name, set.UID, event.Message))
+		}
+	}
 }
 
 func (test *bpnFixture) releaseCleanupRequests(check func(string, func() error)) bool {
@@ -696,9 +750,9 @@ func (test *bpnFixture) removeCleanupRequest(request *unstructured.Unstructured)
 		return test.deleteSBRAndWaitForBaselineRestrictionsWithin(ctx, request)
 	}
 
-	return bpnCleanupPoll(sbrparams.BPNNHCHealthyDelay+sbrparams.BPNRelease, func(ctx context.Context) error {
+	return bpnCleanupPoll(test.nhcHealthyDelay+sbrparams.BPNRelease, func(ctx context.Context) error {
 		err := bpnCleanupAPI(ctx, func(call context.Context) error {
-			_, err := test.getAndCheckSBRCR(call, request)
+			err := test.checkLiveRequestIdentity(call, request)
 
 			return err
 		})
@@ -909,6 +963,16 @@ func (test *bpnFixture) deleteFixture(ctx context.Context, object *unstructured.
 	if current.GetUID() != uid {
 		return bpnPermanentError{fmt.Errorf("%s %s UID changed during deletion", object.GetKind(), object.GetName())}
 	}
+	if test.config != nil && uid == test.config.GetUID() {
+		checks, _, err := unstructured.NestedFieldNoCopy(current.Object, "status", "retirement", "outstandingChecks")
+		if err != nil {
+			return err
+		}
+
+		return fmt.Errorf("configuration %s/%s UID %s deletionTimestamp=%v finalizers=%v outstandingChecks=%v",
+			current.GetNamespace(), current.GetName(), uid, current.GetDeletionTimestamp(), current.GetFinalizers(), checks,
+		)
+	}
 
 	return fmt.Errorf("normal deletion of %s %s remains pending", object.GetKind(), object.GetName())
 }
@@ -939,6 +1003,16 @@ func (test *bpnFixture) checkNoOwnedSBRConfigOperands(ctx context.Context, owner
 		return fmt.Errorf("configuration-owned operands remain: %s", strings.Join(remaining, ", "))
 	}
 
+	for index := range test.nodes {
+		node, err := test.getNodeForCleanup(ctx, index)
+		if err != nil {
+			return err
+		}
+		if err := bpnRetiredAssignment(node, test.config.GetUID()); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -947,7 +1021,12 @@ func (test *bpnFixture) listOwnedSBRConfigOperandsAndRecordUIDs(
 ) ([]string, error) {
 	var remaining []string
 	var firstError error
-	for _, resource := range []string{"daemonsets", "pods", "persistentvolumeclaims"} {
+	apps := schema.GroupVersion{Group: "apps", Version: "v1"}
+	for _, gvr := range []schema.GroupVersionResource{
+		apps.WithResource("daemonsets"), apps.WithResource("deployments"), apps.WithResource("replicasets"),
+		corev1.SchemeGroupVersion.WithResource("pods"), corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims"),
+	} {
+		resource := gvr.Resource
 		if resource == "pods" && test.podRecorder != nil {
 			for _, observation := range test.podRecorder.Snapshot().Observations {
 				pod := observation.Object
@@ -957,11 +1036,6 @@ func (test *bpnFixture) listOwnedSBRConfigOperandsAndRecordUIDs(
 				}
 			}
 		}
-		group, version := "", "v1"
-		if resource == "daemonsets" {
-			group = "apps"
-		}
-		gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: resource}
 		err := bpnCleanupAPI(ctx, func(call context.Context) error {
 			objects, listErr := APIClient.Resource(gvr).Namespace(medik8sparams.OperatorNs).List(call, metav1.ListOptions{})
 			if listErr != nil {
@@ -969,7 +1043,9 @@ func (test *bpnFixture) listOwnedSBRConfigOperandsAndRecordUIDs(
 			}
 			for _, object := range objects.Items {
 				uid := object.GetUID()
-				if uid != "" && (owners[uid] || bpnOwnedBy(object.GetOwnerReferences(), owners)) {
+				configWorkload := (resource == "daemonsets" || resource == "deployments") &&
+					object.GetLabels()[bpnConfigUIDLabel] == string(test.config.GetUID())
+				if uid != "" && (configWorkload || owners[uid] || bpnOwnedBy(object.GetOwnerReferences(), owners)) {
 					owners[uid] = true
 					remaining = append(remaining, fmt.Sprintf("%s/%s UID %s", resource, object.GetName(), uid))
 				}
@@ -1115,13 +1191,13 @@ func (test *bpnFixture) finalRestoredObservation() error {
 }
 
 func (test *bpnFixture) finalCleanupBoots() error {
-	for _, node := range test.nodes {
+	for index, node := range test.nodes {
 		boot, err := node.host.BootID(context.Background(), sbrparams.BPNHostCall)
 		if err != nil {
 			return err
 		}
-		if boot != node.boot {
-			return fmt.Errorf("node %s rebooted after restoration", node.initial.Name)
+		if err := test.checkCurrentHostBoot(context.Background(), index, boot); err != nil {
+			return err
 		}
 	}
 
@@ -1221,4 +1297,41 @@ type bpnHostSettings struct {
 	host           *helpers.PreparedNodeAccess
 	kubeletStopped bool
 	sysctlSaved    string
+}
+
+func bpnOriginalWorkloadEviction(
+	samples []helpers.RecorderObservation[*corev1.Pod],
+	original *corev1.Pod,
+	evidence bpnCleanupEvidence,
+	deadline time.Time,
+) error {
+	for _, sample := range samples {
+		if sample.UID != original.UID || sample.EventType != watch.Deleted {
+			continue
+		}
+		if sample.At.After(deadline) {
+			return bpnPermanentError{
+				fmt.Errorf("pod UID %s deletion was observed after the OOS eviction limit", sample.UID),
+			}
+		}
+		deletionAt := sample.At
+		if evidence.taintProtocol && sample.Object.DeletionTimestamp != nil {
+			deletionAt = sample.Object.DeletionTimestamp.Time
+		} else if sample.At.Before(evidence.taintObservedAt) {
+			return bpnPermanentError{fmt.Errorf(
+				"INCONCLUSIVE: Pod deletion preceded the Node OOS event without timestamps to establish order",
+			)}
+		}
+		if deletionAt.Before(evidence.taintAt) {
+			return bpnPermanentError{
+				fmt.Errorf(
+					"INCONCLUSIVE: Pod deletion precedes the OOS timestamp and no clock offset bound establishes their order",
+				),
+			}
+		}
+
+		return nil
+	}
+
+	return fmt.Errorf("pod UID %s has no recorded Delete event", original.UID)
 }

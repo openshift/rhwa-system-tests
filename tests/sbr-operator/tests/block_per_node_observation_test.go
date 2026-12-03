@@ -25,21 +25,20 @@ func bpnNewSBRWithIncompleteCleanup() (*unstructured.Unstructured, *corev1.Node,
 	request := &unstructured.Unstructured{Object: map[string]interface{}{
 		"metadata": map[string]interface{}{"name": node.Name, "namespace": "operator", "uid": "request-original"},
 		"status": map[string]interface{}{
-			"policy": sbrparams.BPNPolicyOnTimeout, "beforeBootID": "original-boot",
-			"offeredAt":      start.Add(-sbrparams.BPNRebootGrace).Format(time.RFC3339Nano),
-			"rebootDeadline": start.Format(time.RFC3339Nano),
-			"cleanup": map[string]interface{}{
-				"startedAt":           start.Format(time.RFC3339Nano),
-				"deadline":            start.Add(sbrparams.BPNCleanupPeriod).Format(time.RFC3339Nano),
-				"phase":               "Incomplete",
-				"outOfServiceApplied": true,
-			},
+			"nodeUID": string(node.UID), "configUID": "config-original", "beforeBootID": "original-boot",
+			"oosConfirmedAt": start.Format(time.RFC3339Nano),
 			"conditions": []interface{}{
-				map[string]interface{}{"type": "FencingSucceeded", "status": "True", "reason": bpnRebootGraceExpired},
-				map[string]interface{}{"type": "Succeeded", "status": "True"},
-				map[string]interface{}{"type": "Ready", "status": "True"},
-				map[string]interface{}{"type": "Processing", "status": "False"},
-				map[string]interface{}{"type": "FencingInProgress", "status": "False"},
+				map[string]interface{}{
+					"type":               "Accepted",
+					"status":             "True",
+					"reason":             "TargetConfirmedCordon",
+					"lastTransitionTime": start.Add(-time.Minute).Format(time.RFC3339Nano),
+				},
+				map[string]interface{}{"type": "FencingSucceeded", "status": "True", "reason": bpnWaitCompletedReason},
+				map[string]interface{}{"type": "Succeeded", "status": "True", "reason": bpnWaitCompletedReason},
+				map[string]interface{}{"type": "Ready", "status": "True", "reason": bpnWaitCompletedReason},
+				map[string]interface{}{"type": "Processing", "status": "False", "reason": bpnWaitCompletedReason},
+				map[string]interface{}{"type": "FencingInProgress", "status": "False", "reason": bpnWaitCompletedReason},
 			},
 		},
 	}}
@@ -55,17 +54,108 @@ func bpnSBRModifiedObservation(
 	}
 }
 
-func TestBPNTerminalRequestedResultRequiresCleanupPhase(t *testing.T) {
-	for _, phase := range []string{"Completed", "Incomplete", "Unknown", "", "Pending", "Skipped"} {
-		t.Run(phase, func(t *testing.T) {
-			request, _, _ := bpnNewSBRWithIncompleteCleanup()
-			if err := unstructured.SetNestedField(request.Object, phase, "status", "cleanup", "phase"); err != nil {
-				t.Fatal(err)
+func bpnSetTerminalReason(t *testing.T, request *unstructured.Unstructured, reason string) {
+	t.Helper()
+	conditions, _, err := unstructured.NestedSlice(request.Object, "status", "conditions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range conditions[1:] {
+		condition, ok := item.(map[string]interface{})
+		if !ok {
+			t.Fatal("condition must be an object")
+		}
+		condition["reason"] = reason
+	}
+	if err := unstructured.SetNestedSlice(request.Object, conditions, "status", "conditions"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBPNTerminalResultRequiresAllReasons(t *testing.T) {
+	request, _, _ := bpnNewSBRWithIncompleteCleanup()
+	if reason, err := bpnCheckOOSPolicySuccess(request); err != nil || reason != bpnWaitCompletedReason {
+		t.Fatalf("terminal reason = %q, error = %v", reason, err)
+	}
+	for conditionIndex := 1; conditionIndex <= 5; conditionIndex++ {
+		for _, invalidReason := range []string{bpnCleanupObservedReason, ""} {
+			changed := request.DeepCopy()
+			conditions, _, _ := unstructured.NestedSlice(changed.Object, "status", "conditions")
+			condition, ok := conditions[conditionIndex].(map[string]interface{})
+			if !ok {
+				t.Fatal("condition must be an object")
 			}
-			err := bpnCheckSBRSuccessAndCleanupResult(request)
-			valid := phase == "Completed" || phase == "Incomplete" || phase == "Unknown"
-			if (err == nil) != valid {
-				t.Fatalf("phase %q: got %v, valid=%v", phase, err, valid)
+			condition["reason"] = invalidReason
+			_ = unstructured.SetNestedSlice(changed.Object, conditions, "status", "conditions")
+			if _, err := bpnCheckOOSPolicySuccess(changed); err == nil {
+				t.Fatalf("condition %d with reason %q must fail", conditionIndex, invalidReason)
+			}
+		}
+	}
+}
+
+func TestBPNCleanupHistoryChecksReasonAndDeadline(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		reason       string
+		delay        time.Duration
+		confirmation bool
+		wantError    bool
+	}{
+		{name: "early cleanup observed", reason: bpnCleanupObservedReason, delay: time.Second, confirmation: true},
+		{name: "cleanup without confirmation", reason: bpnCleanupObservedReason, delay: time.Second, wantError: true},
+		{
+			name: "early wait completed", reason: bpnWaitCompletedReason,
+			delay: time.Second, confirmation: true, wantError: true,
+		},
+		{
+			name: "wait completed at deadline", reason: bpnWaitCompletedReason,
+			delay: sbrparams.BPNCleanupPeriod, confirmation: true,
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			request, node, start := bpnNewSBRWithIncompleteCleanup()
+			bpnSetTerminalReason(t, request, scenario.reason)
+			if !scenario.confirmation {
+				unstructured.RemoveNestedField(request.Object, "status", "oosConfirmedAt")
+			}
+			samples := []helpers.RecorderObservation[*unstructured.Unstructured]{
+				bpnSBRModifiedObservation(request, start.Add(scenario.delay)),
+			}
+			err := bpnCleanupHistory(samples, request, node, bpnCleanupEvidence{
+				startedAt: start, deadline: start.Add(sbrparams.BPNCleanupPeriod), publishedAt: start,
+			})
+			if (err != nil) != scenario.wantError {
+				t.Fatalf("cleanup history error = %v", err)
+			}
+		})
+	}
+}
+
+func TestBPNCleanupHistoryRetainsTerminalReason(t *testing.T) {
+	for _, change := range []string{"unchanged", "replaced", "removed"} {
+		t.Run(change, func(t *testing.T) {
+			request, node, start := bpnNewSBRWithIncompleteCleanup()
+			bpnSetTerminalReason(t, request, bpnCleanupObservedReason)
+			changed := request.DeepCopy()
+			switch change {
+			case "replaced":
+				bpnSetTerminalReason(t, changed, bpnWaitCompletedReason)
+			case "removed":
+				conditions, _, _ := unstructured.NestedSlice(changed.Object, "status", "conditions")
+				_ = unstructured.SetNestedSlice(changed.Object, conditions[:1], "status", "conditions")
+			}
+			deadline := start.Add(sbrparams.BPNCleanupPeriod)
+			samples := []helpers.RecorderObservation[*unstructured.Unstructured]{
+				bpnSBRModifiedObservation(request, deadline),
+				bpnSBRModifiedObservation(changed, deadline.Add(time.Second)),
+				bpnSBRModifiedObservation(request, deadline.Add(2*time.Second)),
+			}
+			err := bpnCleanupHistory(samples, request, node, bpnCleanupEvidence{
+				startedAt: start, deadline: deadline, publishedAt: start,
+			})
+			if (err != nil) != (change != "unchanged") {
+				t.Fatalf("terminal reason change %s: %v", change, err)
 			}
 		})
 	}
@@ -97,81 +187,99 @@ func TestBPNRequestIdentityUsesOriginalNode(t *testing.T) {
 }
 
 func TestBPNCleanupHistoryRejectsTemporaryTimestampChanges(t *testing.T) {
-	for _, field := range []string{"startedAt", "deadline"} {
-		for _, action := range []string{"change", "remove"} {
-			t.Run(field+"/"+action, func(t *testing.T) {
-				request, node, start := bpnNewSBRWithIncompleteCleanup()
-				changed := request.DeepCopy()
-				if action == "remove" {
-					unstructured.RemoveNestedField(changed.Object, "status", "cleanup", field)
-				} else if err := unstructured.SetNestedField(changed.Object,
-					start.Add(time.Hour).Format(time.RFC3339Nano), "status", "cleanup", field); err != nil {
-					t.Fatal(err)
-				}
-				samples := []helpers.RecorderObservation[*unstructured.Unstructured]{
-					bpnSBRModifiedObservation(request, start), bpnSBRModifiedObservation(changed, start.Add(time.Second)),
-					bpnSBRModifiedObservation(request.DeepCopy(), start.Add(2*time.Second)),
-				}
-				evidence := bpnCleanupEvidence{startedAt: start, deadline: start.Add(sbrparams.BPNCleanupPeriod)}
-				if err := bpnCleanupHistory(samples, request, node, evidence); err == nil {
-					t.Fatal("temporary timestamp change must fail even after restoration")
-				}
-			})
-		}
+	for _, action := range []string{"change", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			request, node, start := bpnNewSBRWithIncompleteCleanup()
+			// These observations precede terminal success.
+			_ = unstructured.SetNestedSlice(
+				request.Object,
+				[]interface{}{
+					map[string]interface{}{
+						"type":               "Accepted",
+						"status":             "True",
+						"reason":             "TargetConfirmedCordon",
+						"lastTransitionTime": start.Add(-time.Minute).Format(time.RFC3339Nano),
+					},
+				},
+				"status",
+				"conditions",
+			)
+			changed := request.DeepCopy()
+			if action == "remove" {
+				unstructured.RemoveNestedField(changed.Object, "status", "oosConfirmedAt")
+			} else {
+				_ = unstructured.SetNestedField(
+					changed.Object, start.Add(time.Hour).Format(time.RFC3339Nano), "status", "oosConfirmedAt",
+				)
+			}
+			samples := []helpers.RecorderObservation[*unstructured.Unstructured]{
+				bpnSBRModifiedObservation(request, start),
+				bpnSBRModifiedObservation(changed, start.Add(time.Second)),
+				bpnSBRModifiedObservation(request, start.Add(2*time.Second)),
+			}
+			if bpnCleanupHistory(
+				samples,
+				request,
+				node,
+				bpnCleanupEvidence{startedAt: start, deadline: start.Add(sbrparams.BPNCleanupPeriod)},
+			) == nil {
+				t.Fatal("temporary confirmation change must fail")
+			}
+		})
 	}
 }
 
-func TestBPNPolicyEvidenceCanPrecedeTerminalCleanupAndCRDeletion(t *testing.T) {
+func TestBPNConfirmationCanPrecedeTerminalSuccessAndDeletion(t *testing.T) {
 	request, node, start := bpnNewSBRWithIncompleteCleanup()
-	if err := unstructured.SetNestedField(request.Object, "Observing", "status", "cleanup", "phase"); err != nil {
-		t.Fatal(err)
-	}
-	publishedBy := start.Add(time.Minute)
-	deleted := bpnSBRModifiedObservation(request, publishedBy)
+	_ = unstructured.SetNestedSlice(
+		request.Object,
+		[]interface{}{
+			map[string]interface{}{
+				"type":               "Accepted",
+				"status":             "True",
+				"reason":             "TargetConfirmedCordon",
+				"lastTransitionTime": start.Add(-time.Minute).Format(time.RFC3339Nano),
+			},
+		},
+		"status",
+		"conditions",
+	)
+	deleted := bpnSBRModifiedObservation(request, start.Add(time.Minute))
 	deleted.EventType = watch.Deleted
 	samples := []helpers.RecorderObservation[*unstructured.Unstructured]{
-		bpnSBRModifiedObservation(request, start), deleted,
+		bpnSBRModifiedObservation(request, start),
+		deleted,
 	}
-	evidence, err := bpnOOSPolicyEvidence(samples, request, node, start, publishedBy)
-	if err != nil || !evidence.publishedAt.Equal(start) ||
-		!evidence.deadline.Equal(start.Add(sbrparams.BPNCleanupPeriod)) {
-		t.Fatalf("early success evidence must remain valid after CR deletion: %+v, %v", evidence, err)
+	evidence, err := bpnOOSPolicyEvidence(samples, request, node, start, start.Add(time.Minute))
+	if err != nil || !evidence.deadline.Equal(start.Add(sbrparams.BPNCleanupPeriod)) {
+		t.Fatalf("confirmation evidence: %+v %v", evidence, err)
 	}
 	if err := bpnCleanupHistory(samples, request, node, evidence); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bpnOOSPolicyEvidence(samples[1:], request, node, start, publishedBy); err == nil {
-		t.Fatal("a Delete event alone cannot prove active policy success")
-	}
-
-	late := []helpers.RecorderObservation[*unstructured.Unstructured]{
-		bpnSBRModifiedObservation(request, publishedBy.Add(time.Second)),
-	}
-	if _, err := bpnOOSPolicyEvidence(late, request, node, start, publishedBy); err == nil {
-		t.Fatal("a late observation cannot prove timely policy success")
+	if _, err := bpnOOSPolicyEvidence(samples[1:], request, node, start, start.Add(time.Minute)); err == nil {
+		t.Fatal("Delete event cannot prove active confirmation")
 	}
 }
 
-func TestBPNRetainedCleanupAllowsEarlyPolicySuccess(t *testing.T) {
-	request, _, start := bpnNewSBRWithIncompleteCleanup()
-	deadline := start.Add(sbrparams.BPNCleanupPeriod)
-	if err := bpnRetainedCleanupResult(request, deadline.Add(-time.Second), deadline); err == nil {
-		t.Fatal("a retained Pod must keep cleanup active until the stored deadline")
-	}
-	if err := bpnRetainedCleanupResult(request, deadline, deadline); err != nil {
-		t.Fatal(err)
-	}
-	if err := unstructured.SetNestedField(request.Object, "Observing", "status", "cleanup", "phase"); err != nil {
-		t.Fatal(err)
-	}
-	if err := bpnRetainedCleanupResult(request, start, deadline); err != nil {
-		t.Fatal("a retained Pod must permit policy success while cleanup continues", err)
-	}
-	if err := unstructured.SetNestedField(request.Object, "Completed", "status", "cleanup", "phase"); err != nil {
-		t.Fatal(err)
-	}
-	if err := bpnRetainedCleanupResult(request, deadline, deadline); err == nil {
-		t.Fatal("a retained Pod must prevent cleanup Completed")
+func TestBPNEarlyDeletionHistoryRejectsTerminalReport(t *testing.T) {
+	for _, reason := range []string{bpnCleanupObservedReason, bpnWaitCompletedReason} {
+		t.Run(reason, func(t *testing.T) {
+			request, node, start := bpnNewSBRWithIncompleteCleanup()
+			bpnSetTerminalReason(t, request, reason)
+			evidence := bpnCleanupEvidence{startedAt: start, deadline: start.Add(5 * time.Minute), publishedAt: start}
+			samples := []helpers.RecorderObservation[*unstructured.Unstructured]{
+				bpnSBRModifiedObservation(request, evidence.deadline),
+			}
+			if bpnEarlyDeletionHistory(samples, request, node, evidence) == nil {
+				t.Fatal("15A must reject either terminal reason before deletion")
+			}
+			conditions, _, _ := unstructured.NestedSlice(request.Object, "status", "conditions")
+			_ = unstructured.SetNestedSlice(request.Object, conditions[:1], "status", "conditions")
+			if err := bpnEarlyDeletionHistory(samples, request, node, evidence); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
@@ -306,7 +414,9 @@ func TestBPNPermanentCoverageUsesOnlyRequiredInterval(t *testing.T) {
 		t.Run(example.name, func(t *testing.T) {
 			snapshot := helpers.RecorderSnapshot[*corev1.Node]{
 				PendingSince: start,
-				Gaps:         []helpers.RecorderGap{{StartedAt: example.gapStart, EndedAt: example.gapEnd, Reason: "expired"}},
+				Gaps: []helpers.RecorderGap{
+					{StartedAt: example.gapStart, EndedAt: example.gapEnd, Reason: "expired"},
+				},
 			}
 			err := bpnPermanentCoverage(snapshot, start, start.Add(time.Minute))
 			if bpnIsPermanent(err) != example.wantPermanent {
@@ -376,21 +486,5 @@ func TestBPNCrashRequestLifetimeRequiresOriginalUIDAndDeletion(t *testing.T) {
 	samples = append(samples, bpnSBRModifiedObservation(replacement, deleted.At.Add(time.Second)))
 	if err := bpnCheckCrashRequestLifetime(samples, node, request, baseline, start); err == nil {
 		t.Fatal("a replacement request must fail even after the original was deleted")
-	}
-}
-
-func TestBPNCrashBootHistoryAllowsDelayedOriginalSample(t *testing.T) {
-	node := &bpnNode{initial: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "target"}}, boot: "new-boot"}
-	from := time.Now()
-	samples := []bpnBootSample{
-		{Node: "target", At: from, ID: "new-boot"},
-		{Node: "target", At: from.Add(time.Second), ID: "original-boot"},
-	}
-	if err := bpnCheckTargetBootChange(samples, node, from, "original-boot"); err != nil {
-		t.Fatalf("a delayed original boot observation is valid: %v", err)
-	}
-	samples = append(samples, bpnBootSample{Node: "target", At: from.Add(2 * time.Second), ID: "extra-boot"})
-	if err := bpnCheckTargetBootChange(samples, node, from, "original-boot"); err == nil {
-		t.Fatal("a third distinct target boot ID must fail")
 	}
 }

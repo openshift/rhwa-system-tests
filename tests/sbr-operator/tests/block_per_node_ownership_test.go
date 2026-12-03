@@ -96,6 +96,32 @@ func TestBPNConfigurationOwnershipIncludesDeletedAgentHistory(t *testing.T) {
 	}
 }
 
+func TestBPNConfigurationOwnershipFollowsLabelledWorkloads(t *testing.T) {
+	agent := bpnNewObjectWithOwnerUID("DaemonSet", "agent", "agent-set", "")
+	watcher := bpnNewObjectWithOwnerUID("Deployment", "watcher", "watcher-deployment", "")
+	for _, workload := range []*unstructured.Unstructured{agent, watcher} {
+		workload.SetOwnerReferences(nil)
+		workload.SetLabels(map[string]string{bpnConfigUIDLabel: "config"})
+	}
+	objects := []*unstructured.Unstructured{
+		agent, watcher,
+		bpnNewObjectWithOwnerUID("ReplicaSet", "watcher", "watcher-set", "watcher-deployment"),
+		bpnNewObjectWithOwnerUID("Pod", "watcher", "watcher-pod", "watcher-set"),
+		bpnNewObjectWithOwnerUID("Pod", "agent", "agent-pod", "agent-set"),
+		bpnNewObjectWithOwnerUID("PersistentVolumeClaim", "probe", "claim", "agent-pod"),
+	}
+	testCase, _ := bpnUseFakeAPIWithOwnedOperands(t, objects...)
+	owners := map[types.UID]bool{}
+	if err := testCase.recordSBRConfigAndOperandUIDs(owners); err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range objects {
+		if !owners[object.GetUID()] {
+			t.Fatalf("cleanup did not capture %s UID %s", object.GetKind(), object.GetUID())
+		}
+	}
+}
+
 func TestBPNConfigurationOwnershipPreservesUnownedReplacements(t *testing.T) {
 	objects := []*unstructured.Unstructured{
 		bpnNewObjectWithOwnerUID("DaemonSet", "agent", "new-set", "foreign-config"),
@@ -137,8 +163,8 @@ func TestBPNConfigurationOwnershipScansAfterListFailure(t *testing.T) {
 	if !owners[pod.GetUID()] || !owners[claim.GetUID()] {
 		t.Fatal("the scan must capture all reachable descendants after a list failure")
 	}
-	if len(fakeClient.Actions()) != 3 {
-		t.Fatalf("the scan must inspect all three kinds, got %d calls", len(fakeClient.Actions()))
+	if len(fakeClient.Actions()) != 5 {
+		t.Fatalf("the scan must inspect all five kinds, got %d calls", len(fakeClient.Actions()))
 	}
 }
 
@@ -160,8 +186,8 @@ func TestBPNConfigurationOwnershipFailurePreservesFixtures(t *testing.T) {
 	if !errors.Is(failures["record configuration ownership"], listFailure) {
 		t.Fatalf("cleanup must report the ownership failure: %v", failures)
 	}
-	if len(fakeClient.Actions()) != 3 {
-		t.Fatalf("cleanup must attempt all three ownership lists, got %d calls", len(fakeClient.Actions()))
+	if len(fakeClient.Actions()) != 5 {
+		t.Fatalf("cleanup must attempt all five ownership lists, got %d calls", len(fakeClient.Actions()))
 	}
 	for _, action := range fakeClient.Actions() {
 		if action.GetVerb() != "list" {
@@ -173,7 +199,7 @@ func TestBPNConfigurationOwnershipFailurePreservesFixtures(t *testing.T) {
 func bpnNewObjectWithOwnerUID(kind, name string, uid, owner types.UID) *unstructured.Unstructured {
 	object := &unstructured.Unstructured{}
 	object.SetAPIVersion("v1")
-	if kind == "DaemonSet" {
+	if kind == "DaemonSet" || kind == "Deployment" || kind == "ReplicaSet" {
 		object.SetAPIVersion("apps/v1")
 	}
 	object.SetKind(kind)
@@ -195,9 +221,11 @@ func bpnUseFakeAPIWithOwnedOperands(t *testing.T,
 	}
 	fakeClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{
-			{Group: "apps", Version: "v1", Resource: "daemonsets"}: "DaemonSetList",
-			{Version: "v1", Resource: "pods"}:                      "PodList",
-			{Version: "v1", Resource: "persistentvolumeclaims"}:    "PersistentVolumeClaimList",
+			{Group: "apps", Version: "v1", Resource: "daemonsets"}:  "DaemonSetList",
+			{Group: "apps", Version: "v1", Resource: "deployments"}: "DeploymentList",
+			{Group: "apps", Version: "v1", Resource: "replicasets"}: "ReplicaSetList",
+			{Version: "v1", Resource: "pods"}:                       "PodList",
+			{Version: "v1", Resource: "persistentvolumeclaims"}:     "PersistentVolumeClaimList",
 		}, resources...)
 	originalClient := APIClient
 	APIClient = &clients.Settings{Interface: fakeClient}

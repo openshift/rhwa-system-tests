@@ -700,7 +700,7 @@ All cases retain `feature:block-per-node`, `tier:preview`, and `tier:resiliency`
 |---|---|
 | 02 | API loss on one worker, then all workers - No reboot or remediation |
 | 03 | Broad storage failure - NHC remediates only the original target |
-| 04 | Combined outage with OnTimeout - Reboot, OOS at grace expiry, and bounded kubelet startup |
+| 04 | Combined outage - At least one target reboot, peer OOS, and bounded kubelet startup |
 | 05 | Single-worker network isolation - Healthy storage prevents reboot |
 | 06 | Target storage failure - NHC remediation and workload evacuation |
 | 07 | SysRq kernel panic - Unhealthy reporting, NHC remediation, and recovery |
@@ -715,8 +715,8 @@ All cases retain `feature:block-per-node`, `tier:preview`, and `tier:resiliency`
 | 17B | Requested and autonomous attempts - Separate limits and request identities |
 | 17E | API interruption during storage recovery - A later autonomous reboot is permitted |
 | 17F | Storage interruption during recovery - Another autonomous reboot remains blocked |
-| 18 | OnReboot without boot evidence - OOS waits for matching evidence |
-| 19 | Runner-created CRs - No offer, reboot, or scheduling restriction |
+| 18 | Target API reconnects - Peer acceptance and the original OOS deadline persist |
+| 19 | Runner-created CRs - No acceptance, reboot, or scheduling restriction |
 | 20 | Watcher storage reads fail - Healthy workers remain available |
 | 21 | Autonomous reboot without a CR - The local agent releases the rejoin cordon |
 | 22 | NHC claims a rejoin cordon - The peer releases it while storage remains failed |
@@ -726,15 +726,16 @@ Sort workers by Node name. Index zero is the target. Every other worker is a pee
 Case 03 selects all workers with NHC `minHealthy: N-1`. Target-only policies allow other cases to keep peer faults active.
 Every positive remediation request must originate from NHC. Only case 19 creates remediation CRs directly.
 
-Ordinary workload Pods must disappear after OOS, including OnTimeout cases. Replacement workload readiness is outside scope.
+Ordinary workload Pods must disappear after OOS. Replacement workload readiness is outside scope.
 Cases 15A and 15B deliberately retain a finalizer-held Pod to check cleanup and restriction ownership.
-Check policy success at OOS independently of boot evidence and cleanup completion.
-Recovery requires Ready Nodes, expected API/host boot IDs, healthy storage, and Ready agents and reporters on every worker.
+After OOS confirmation, the peer reports success when a complete check finds no relevant Pods, VMIs, or volume attachments, or at the five-minute deadline. Case 15A deletes its CR before expiry. Case 15B keeps its Pod through expiry.
+Recovery requires Ready Nodes, expected API/host boot IDs, healthy storage, and Ready agents on every worker.
 Check normal CR deletion and baseline cordons and taints before configuration deletion.
 Require the rejoin ownership annotation to disappear and `SBRRejoinPending` to clear.
-During intentional continued storage failure, require the target agent to run and the reporter to be Ready before continuing.
+While target storage remains unavailable, check that the target agent container is running.
 
-Cases 04, 07, 18, and 20 use one target per watcher group and require concurrent RWX raw Block access.
+Full cases 04, 07, 08, 18, and 20 use one target per watcher group and require concurrent RWX raw Block access.
+Cases 04 and 07 require at least one changed target host boot ID. Case 07 uses a 10-minute NHC healthy delay. Case 18 uses a 25-minute OOS delay.
 Case 20 requires a native device-scoped read fault. Pod network isolation cannot establish a kernel RBD read failure.
 All faults use existing host facilities and preserve management access. No helper image or package installation is permitted.
 The tests use the existing `WORKLOAD_IMAGE`. `SBR_RBD_STORAGE_CLASS` resolves an ambiguous RBD class selection.

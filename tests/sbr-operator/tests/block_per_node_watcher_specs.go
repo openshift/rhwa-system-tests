@@ -27,7 +27,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 				By("Configure one target per watcher group. Establish a healthy baseline with active NHC.")
 				test.prepareNodesAndCreateSBRConfig()
 				test.createActiveNHCAndSBRTemplate()
-				test.waitForAgentReporterAndStorageReadiness()
+				test.waitForAgentAndStorageReadiness()
 				probe := test.prepareWatcherProbe()
 				test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
@@ -44,14 +44,15 @@ var _ = Describe("SBR BlockPerNode", Serial,
 				By("Inject an I/O error on the watcher mapping only. Confirm the watcher direct read fails.")
 				Expect(test.checkWatcherProbeBindings(test.ctx, probe, true)).To(Succeed(),
 					"The writer and watcher must still reference the original probe claim")
+				restore := func(ctx context.Context) error { return test.restoreWatcherRead(ctx, probe, fault) }
 				DeferCleanup(func() {
 					ctx, cancel := context.WithTimeout(context.Background(), sbrparams.BPNCleanupPeriod)
 					defer cancel()
-					err := bpnCleanupPollWithin(ctx, fault.restore)
+					err := bpnCleanupPollWithin(ctx, restore)
 					if err != nil {
 						bpnRecoveryFailed = true
 					}
-					Expect(err).NotTo(HaveOccurred(), "Restore the watcher device and host fault controls")
+					Expect(err).NotTo(HaveOccurred(), "Restore fault controls and the original Ready watcher's claim access")
 				})
 				test.disrupted = true
 				Expect(fault.activate(test.ctx)).To(Succeed(), "The fault must apply only to the watcher mapping")
@@ -73,14 +74,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 				})
 
 				By("Restore the watcher mapping. Require successful reads and full worker recovery before common cleanup.")
-				Expect(fault.restore(test.ctx)).To(Succeed(), "Restore the watcher device and host fault controls")
-				Eventually(func() error {
-					if err := test.checkWatcherProbeBindings(test.ctx, probe, true); err != nil {
-						return err
-					}
-
-					return probe.watcher.directRead(test.ctx)
-				}, sbrparams.BPNFaultReady, sbrparams.BPNPoll).Should(Succeed(),
+				Expect(bpnCleanupPoll(sbrparams.BPNFaultReady, restore)).To(Succeed(),
 					"The original Ready watcher must read the probe after the fault is removed")
 				test.waitForWorkerRecovery(corev1.ConditionFalse)
 				test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
@@ -112,8 +106,10 @@ func (test *bpnFixture) observeWatcherReadFailure(
 	probe *bpnWatcherProbe, fault *bpnWatcherReadFault, address string, port int32,
 ) {
 	GinkgoHelper()
+	test.beginWriterObservation()
 	test.observeInterval(sbrparams.BPNNoReboot, test.baseline, func() error {
 		for _, check := range []func() error{
+			test.checkWriterProgress,
 			func() error { return test.checkBootsWithoutRequests(test.baseline, test.baseline) },
 			func() error {
 				return test.checkRecordedNodeStorageHealth(corev1.ConditionFalse, test.baseline, time.Now())
@@ -131,4 +127,17 @@ func (test *bpnFixture) observeWatcherReadFailure(
 
 		return nil
 	})
+}
+
+func (test *bpnFixture) restoreWatcherRead(
+	ctx context.Context, probe *bpnWatcherProbe, fault *bpnWatcherReadFault,
+) error {
+	if err := fault.restore(ctx); err != nil {
+		return err
+	}
+	if err := test.checkWatcherProbeBindings(ctx, probe, true); err != nil {
+		return err
+	}
+
+	return probe.watcher.directRead(ctx)
 }

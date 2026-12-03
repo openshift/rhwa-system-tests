@@ -18,8 +18,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+func (test *bpnFixture) additionalTargetBootsAllowed(index int) bool {
+	return index == 0 && test.allowAdditionalTargetBoots && !test.nodes[0].rebootObservedAt.IsZero()
+}
+
 func (test *bpnFixture) waitForWorkerRecovery(targetStorageStatus corev1.ConditionStatus) {
 	GinkgoHelper()
+	if test.writerChecksRequired() {
+		test.resetWriterProgress()
+	}
 	ctx, cancel := context.WithTimeout(test.ctx, sbrparams.BPNNodeReady)
 	defer cancel()
 	Expect(bpnCleanupPollWithin(ctx, func(call context.Context) error {
@@ -28,6 +35,9 @@ func (test *bpnFixture) waitForWorkerRecovery(targetStorageStatus corev1.Conditi
 }
 
 func (test *bpnFixture) checkWorkerRecoveryWithinPoll(ctx context.Context) error {
+	if test.recoveryWriterChecksRequired() {
+		return test.checkWorkerRecovery(ctx, corev1.ConditionFalse)
+	}
 	call, cancel := context.WithTimeout(ctx, sbrparams.BPNPoll)
 	defer cancel()
 
@@ -49,8 +59,14 @@ func (test *bpnFixture) checkWorkerRecovery(ctx context.Context, targetStorageSt
 		return err
 	}
 
+	if test.writerChecksRequired() && targetStorageStatus == corev1.ConditionFalse {
+		if err := test.refreshWriterProgress(ctx); err != nil {
+			return err
+		}
+	}
+
 	if err := bpnCleanupAPI(ctx, func(call context.Context) error {
-		return test.checkAgentAndReporterState(call, runningTargetContainers, targetStorageStatus == corev1.ConditionTrue)
+		return test.checkAgentState(call, runningTargetContainers, targetStorageStatus == corev1.ConditionTrue)
 	}); err != nil {
 		return err
 	}
@@ -69,7 +85,8 @@ func (test *bpnFixture) checkWorkerRecoveryInAPI(
 		if !helpers.IsNodeReady(current) {
 			return fmt.Errorf("node %s is not Ready", current.Name)
 		}
-		if current.Status.NodeInfo.BootID != node.boot {
+		if current.Status.NodeInfo.BootID == "" ||
+			(!test.additionalTargetBootsAllowed(index) && current.Status.NodeInfo.BootID != node.boot) {
 			return fmt.Errorf("node %s API boot ID %q must match expected boot ID %q",
 				current.Name, current.Status.NodeInfo.BootID, node.boot)
 		}
@@ -120,8 +137,8 @@ func (test *bpnFixture) checkRecoveredHosts(ctx context.Context) (map[string]boo
 			} else {
 				boot, err = node.host.BootID(ctx, sbrparams.BPNHostCall)
 			}
-			if err == nil && boot != node.boot {
-				err = fmt.Errorf("host boot ID %q must match expected boot ID %q", boot, node.boot)
+			if err == nil {
+				err = test.checkCurrentHostBoot(ctx, index, boot)
 			}
 			if err != nil {
 				failures[index] = fmt.Errorf("node %s: %w", node.initial.Name, err)
@@ -131,6 +148,28 @@ func (test *bpnFixture) checkRecoveredHosts(ctx context.Context) (map[string]boo
 	pending.Wait()
 
 	return runningTargetContainers, errors.Join(failures...)
+}
+
+func (test *bpnFixture) checkCurrentHostBoot(ctx context.Context, index int, boot string) error {
+	node := test.nodes[index]
+	expectedBoot := node.boot
+	if test.additionalTargetBootsAllowed(index) {
+		current, err := test.getNodeForCleanup(ctx, index)
+		if err != nil {
+			return err
+		}
+		expectedBoot = current.Status.NodeInfo.BootID
+	}
+	if boot == "" || boot != expectedBoot {
+		return fmt.Errorf(
+			"node %s host boot ID %q differs from expected boot ID %q",
+			node.initial.Name,
+			boot,
+			expectedBoot,
+		)
+	}
+
+	return nil
 }
 
 func bpnReadRebootedHostContainers(ctx context.Context, node *bpnNode) (string, map[string]bool, error) {
