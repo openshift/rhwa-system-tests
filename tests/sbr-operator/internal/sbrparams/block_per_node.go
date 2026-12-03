@@ -4,9 +4,10 @@ import "time"
 
 // BlockPerNode parameters define the fixed configuration and observation limits.
 const (
-	BPNPolicyOnTimeout = "OnTimeout"
-	BPNPolicyOnReboot  = "OnReboot"
-	BPNRebootGrace     = 60 * time.Second
+	BPNPeerCordonDelay   = 3 * time.Second
+	BPNPeerOOSDelay      = time.Minute
+	BPNReconnectOOSDelay = BPNReboot + 5*time.Minute
+	BPNCrashHealthyDelay = 10 * time.Minute
 
 	BPNMinWorkers             = 2
 	BPNSBRTimeoutSeconds      = 30
@@ -24,6 +25,10 @@ const (
 	BPNBaseline        = 60 * time.Second
 	BPNObserverStart   = 60 * time.Second
 	BPNPoll            = 5 * time.Second
+	BPNWatcherPoll     = time.Second
+	BPNWatcherControl  = 30 * time.Second
+	BPNWatcherChange   = 120 * time.Second
+	BPNWatcherExpiry   = 12 * time.Second
 	BPNAPICall         = 10 * time.Second
 	BPNHostCall        = 15 * time.Second
 	BPNFaultReady      = 60 * time.Second

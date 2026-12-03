@@ -16,6 +16,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 type bpnProbeDevice struct {
@@ -33,6 +34,7 @@ type bpnProbeDevice struct {
 type bpnWatcherProbe struct {
 	writer, watcher bpnProbeDevice
 	claim           *corev1.PersistentVolumeClaim
+	assignment      bpnHeartbeatAssignment
 }
 
 func bpnFindWriterProbe(pods []corev1.Pod, config, target string) (bpnProbeDevice, string, error) {
@@ -44,7 +46,8 @@ func bpnFindWriterProbe(pods []corev1.Pod, config, target string) (bpnProbeDevic
 			continue
 		}
 		for _, volume := range pod.Spec.Volumes {
-			if volume.Ephemeral == nil || volume.Ephemeral.VolumeClaimTemplate == nil {
+			if volume.Name != "storage-probe" || volume.Ephemeral == nil ||
+				volume.Ephemeral.VolumeClaimTemplate == nil {
 				continue
 			}
 			match, err := bpnProbeDeviceForVolume(pod, volume.Name, sbrparams.AgentContainerName)
@@ -69,12 +72,12 @@ func bpnFindWriterProbe(pods []corev1.Pod, config, target string) (bpnProbeDevic
 }
 
 func bpnFindWatcherProbe(
-	pods []corev1.Pod, writer *corev1.Pod, claimName string, requireReady bool,
+	pods []corev1.Pod, writer *corev1.Pod, claimName string, requireReady bool, assigned ...types.UID,
 ) (bpnProbeDevice, error) {
 	var watcher bpnProbeDevice
 	for index := range pods {
 		pod := &pods[index]
-		if pod.Namespace != writer.Namespace || pod.UID == writer.UID {
+		if pod.Namespace != writer.Namespace || pod.UID == writer.UID || (len(assigned) > 0 && pod.UID != assigned[0]) {
 			continue
 		}
 		for _, volume := range pod.Spec.Volumes {
@@ -83,6 +86,7 @@ func bpnFindWatcherProbe(
 				continue
 			}
 			if watcher.pod != nil || !claim.ReadOnly || pod.DeletionTimestamp != nil ||
+				pod.Labels[bpnConfigUIDLabel] != writer.Labels[bpnConfigUIDLabel] || pod.Labels[bpnWatcherGroupLabel] == "" ||
 				pod.Status.Phase != corev1.PodRunning || (requireReady && !bpnPodReady(pod)) ||
 				pod.Spec.NodeName == "" || pod.Spec.NodeName == writer.Spec.NodeName {
 				return bpnProbeDevice{}, fmt.Errorf(
@@ -130,28 +134,33 @@ func (test *bpnFixture) findWatcherProbe(ctx context.Context, requireReady bool)
 	if err != nil {
 		return nil, err
 	}
-	writer, name, err := bpnFindWriterProbe(pods.Items, test.name, test.nodes[0].initial.Name)
+	writer, claim, err := test.resolveWriterFromPods(ctx, 0, pods.Items)
 	if err != nil {
 		return nil, err
 	}
-	claim, err := APIClient.CoreV1Interface.PersistentVolumeClaims(writer.pod.Namespace).
-		Get(ctx, name, metav1.GetOptions{})
+	node, err := test.getNode(ctx, 0)
 	if err != nil {
 		return nil, err
 	}
-	if !metav1.IsControlledBy(claim, writer.pod) {
-		return nil, fmt.Errorf("probe claim %s must belong to agent pod %s", name, writer.pod.Name)
+	assignment, err := bpnReadAssignment(node)
+	if err != nil {
+		return nil, err
 	}
-	if claim.Spec.VolumeMode == nil || *claim.Spec.VolumeMode != corev1.PersistentVolumeBlock ||
-		claim.Status.Phase != corev1.ClaimBound || claim.UID == "" {
-		return nil, fmt.Errorf("claim %s must be a bound Block probe", name)
+	if assignment.ConfigUID != test.config.GetUID() || assignment.AgentPodUID != writer.pod.UID ||
+		assignment.PVCUID != claim.UID {
+		return nil, fmt.Errorf("node %s assignment differs from the current writer and claim", node.Name)
 	}
-	watcher, err := bpnFindWatcherProbe(pods.Items, writer.pod, name, requireReady)
+	name := claim.Name
+	watcher, err := bpnFindWatcherProbe(pods.Items, writer.pod, name, requireReady, assignment.WatcherPodUID)
 	if err != nil {
 		return nil, err
 	}
 
-	return &bpnWatcherProbe{writer: writer, watcher: watcher, claim: claim}, nil
+	if err := test.validateWatcherOwner(ctx, node, watcher.pod); err != nil {
+		return nil, err
+	}
+
+	return &bpnWatcherProbe{writer: writer, watcher: watcher, claim: claim, assignment: assignment}, nil
 }
 
 func (test *bpnFixture) prepareWatcherProbe() *bpnWatcherProbe {
@@ -243,11 +252,20 @@ func (test *bpnFixture) checkWatcherProbeBindings(
 	ctx context.Context, probe *bpnWatcherProbe, requireReady bool,
 ) error {
 	return bpnCleanupAPI(ctx, func(call context.Context) error {
+		config, err := bpnResource(
+			"storagebasedremediationconfigs",
+		).Get(call, test.config.GetName(), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if config.GetUID() != test.config.GetUID() || config.GetDeletionTimestamp() != nil {
+			return fmt.Errorf("the watcher configuration UID changed or the configuration is deleting")
+		}
 		current, err := test.findWatcherProbe(call, requireReady)
 		if err != nil {
 			return err
 		}
-		if current.claim.UID != probe.claim.UID ||
+		if current.assignment != probe.assignment || current.claim.UID != probe.claim.UID ||
 			!bpnSameProbeBinding(&probe.writer, &current.writer) ||
 			!bpnSameProbeBinding(&probe.watcher, &current.watcher) {
 			return fmt.Errorf("writer, watcher or probe claim identity changed")

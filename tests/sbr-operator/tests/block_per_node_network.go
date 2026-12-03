@@ -27,6 +27,11 @@ import (
 	"k8s.io/client-go/tools/remotecommand"
 )
 
+const (
+	bpnConfigUIDLabel    = "sbr.medik8s.io/configuration-uid"
+	bpnWatcherGroupLabel = "sbr.medik8s.io/watcher-group"
+)
+
 func bpnQuote(value string) string { return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'" }
 
 func bpnResolveAPI(ctx context.Context, value string) ([]sbrutils.BlockEndpoint, error) {
@@ -418,7 +423,6 @@ func (test *bpnFixture) currentNamespacePIDs(ctx context.Context, index int, req
 	apiCtx, cancel := context.WithTimeout(ctx, sbrparams.BPNAPICall)
 	pods, err := APIClient.CoreV1Interface.Pods(medik8sparams.OperatorNs).List(apiCtx,
 		metav1.ListOptions{
-			LabelSelector: "sbrconfig=" + test.name,
 			FieldSelector: "spec.nodeName=" + test.nodes[index].initial.Name,
 		})
 	cancel()
@@ -432,6 +436,12 @@ func (test *bpnFixture) currentNamespacePIDs(ctx context.Context, index int, req
 	}
 	loaded := false
 	for _, pod := range pods.Items {
+		_, hasGroup := pod.Labels[bpnWatcherGroupLabel]
+		watcher := hasGroup && test.config != nil && test.config.GetUID() != "" &&
+			pod.Labels[bpnConfigUIDLabel] == string(test.config.GetUID())
+		if pod.Labels["sbrconfig"] != test.name && !watcher {
+			continue
+		}
 		if pod.Spec.HostNetwork || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
 			continue
 		}

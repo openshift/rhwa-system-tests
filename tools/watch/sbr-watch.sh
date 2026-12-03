@@ -78,16 +78,16 @@ nodes() {
 
 requests() {
 	local records
-	if ! records=$(oc get storagebasedremediations -A --request-timeout=10s -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"|"}{.metadata.uid}{"|"}{.metadata.name}{"|"}{range .status.conditions[*]}{.type}{"="}{.status}{"("}{.reason}{"),"}{end}{"|"}{.status.cleanup.phase}{"|"}{.status.cleanup.startedAt}{"|"}{.status.cleanup.deadline}{"\n"}{end}' 2>&1); then
+	if ! records=$(oc get storagebasedremediations -A --request-timeout=10s -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{"|"}{.metadata.uid}{"|"}{.metadata.name}{"|"}{range .status.conditions[*]}{.type}{"="}{.status}{"("}{.reason}{"),"}{end}{"|"}{.status.conditions[?(@.type=="Accepted")].lastTransitionTime}{"|"}{.status.oosConfirmedAt}{"\n"}{end}' 2>&1); then
 		printf '  <SBR request read failed: %s>\n' "$records"
 
 		return
 	fi
 	printf '%s\n' "$records" | awk -F '|' '
-		BEGIN { print "  NAME | UID | TARGET | CONDITIONS | CLEANUP | START | DEADLINE" }
+		BEGIN { print "  NAME | UID | TARGET | CONDITIONS | ACCEPTED AT | OOS CONFIRMED AT" }
 		NF >= 6 {
-			for (column = 1; column <= 7; column++) if ($column == "") $column = "<unset>"
-			printf "  %s | %s | %s | %s | %s | %s | %s\n", $1, $2, $3, $4, $5, $6, $7
+			for (column = 1; column <= 6; column++) if ($column == "") $column = "<unset>"
+			printf "  %s | %s | %s | %s | %s | %s\n", $1, $2, $3, $4, $5, $6
 			seen++
 		}
 		END { if (!seen) print "  <no SBR requests>" }
@@ -117,7 +117,7 @@ snapshot() {
 	nodes
 	printf '\n%s\n' '=== SBR requests ==='
 	requests
-	printf '\n=== Agent and reporter Pods: %s ===\n' "$namespace"
+	printf '\n=== Namespace Pods: %s ===\n' "$namespace"
 	pods
 }
 

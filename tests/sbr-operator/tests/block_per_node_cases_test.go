@@ -43,6 +43,36 @@ func TestBPNPodRemovalNeedsEvidenceBeforeDeadline(t *testing.T) {
 	}
 }
 
+func TestBPNOOSTaintUsesAcceptanceDeadlineDuringAPIIsolation(t *testing.T) {
+	request, target, due := bpnNewSBRWithIncompleteCleanup()
+	tainted := target.DeepCopy()
+	added := metav1.NewTime(due)
+	tainted.Spec.Taints = []corev1.Taint{
+		{
+			Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute,
+			TimeAdded: &added,
+		},
+	}
+	from := due.Add(-time.Minute)
+	through := due.Add(time.Minute)
+	samples := []helpers.RecorderObservation[*corev1.Node]{
+		{At: due.Add(time.Second), UID: target.UID, Object: tainted},
+	}
+	if err := bpnOOSTimingHistory(samples, target, from, through, due, false, request); err != nil {
+		t.Fatal(err)
+	}
+	early := tainted.DeepCopy()
+	earlyAt := metav1.NewTime(due.Add(-time.Second))
+	early.Spec.Taints[0].TimeAdded = &earlyAt
+	samples = append(samples, helpers.RecorderObservation[*corev1.Node]{
+		At: due.Add(-time.Second), UID: target.UID, Object: early,
+	},
+	)
+	if bpnOOSTimingHistory(samples, target, from, through, due, false, request) == nil {
+		t.Fatal("a later valid taint must not hide an early taint")
+	}
+}
+
 func TestBPNHealthIntervalNeedsHealthyBaselineAndHistory(t *testing.T) {
 	start := time.Unix(100, 0)
 	makeSample := func(at time.Time, status corev1.ConditionStatus) helpers.RecorderObservation[*corev1.Node] {

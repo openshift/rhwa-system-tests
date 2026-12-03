@@ -10,16 +10,15 @@ import (
 
 func TestBPNRequestedBootEvidenceMatchesOriginalRequestAndHost(t *testing.T) {
 	for _, test := range []struct {
-		name, phase, observation, before, after string
-		wrongRequest, late, valid               bool
+		name, before                                     string
+		wrongRequest, late, unaccepted, unchanged, valid bool
 	}{
-		{name: "accepted reboot", phase: "BootEnded", observation: "AcceptedBootEnded", valid: true},
-		{name: "observed boot without acceptance", phase: "Cancelled", observation: "BootObserved", valid: true},
-		{name: "matching IDs without verification"},
-		{name: "wrong original boot", phase: "BootEnded", observation: "AcceptedBootEnded", before: "other-boot"},
-		{name: "wrong observed boot", phase: "BootEnded", observation: "AcceptedBootEnded", after: "other-boot"},
-		{name: "unrelated request", phase: "BootEnded", observation: "AcceptedBootEnded", wrongRequest: true},
-		{name: "late evidence", phase: "BootEnded", observation: "AcceptedBootEnded", late: true},
+		{name: "original boot and accepted request", valid: true},
+		{name: "wrong original boot", before: "other-boot"},
+		{name: "unaccepted request", unaccepted: true},
+		{name: "unchanged host boot", unchanged: true},
+		{name: "unrelated request", wrongRequest: true},
+		{name: "late evidence", late: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request, node, from := bpnNewSBRWithIncompleteCleanup()
@@ -28,15 +27,18 @@ func TestBPNRequestedBootEvidenceMatchesOriginalRequestAndHost(t *testing.T) {
 			if test.before != "" {
 				previous = test.before
 			}
-			if test.after != "" {
-				observed = test.after
-			}
 			if test.wrongRequest {
 				current.SetUID("another-request")
 			}
 			status := map[string]interface{}{
-				"nodeUID": string(node.UID), "beforeBootID": previous, "observedBootID": observed,
-				"executionPhase": test.phase, "bootObservation": test.observation,
+				"nodeUID": string(node.UID), "beforeBootID": previous,
+				"conditions": []interface{}{map[string]interface{}{"type": "Accepted", "status": "True"}},
+			}
+			if test.unaccepted {
+				delete(status, "conditions")
+			}
+			if test.unchanged {
+				observed = "original-boot"
 			}
 			if err := unstructured.SetNestedMap(current.Object, status, "status"); err != nil {
 				t.Fatal(err)
@@ -49,7 +51,7 @@ func TestBPNRequestedBootEvidenceMatchesOriginalRequestAndHost(t *testing.T) {
 			samples := []helpers.RecorderObservation[*unstructured.Unstructured]{
 				bpnSBRModifiedObservation(current, observedAt),
 			}
-			got, err := bpnRequestedBootEvidence(samples, request, node, "original-boot", "new-boot", from, deadline)
+			got, err := bpnRequestedBootEvidence(samples, request, node, "original-boot", observed, from, deadline)
 			if (err == nil) != test.valid || (test.valid && !got.Equal(observedAt)) {
 				t.Fatalf("boot evidence time = %s, error = %v, want valid = %t", got, err, test.valid)
 			}

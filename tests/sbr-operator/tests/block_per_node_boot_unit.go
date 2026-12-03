@@ -82,6 +82,20 @@ func (test *bpnFixture) readBootUnitTiming(ctx context.Context) (bpnBootUnitTimi
 	const exitProperty = "ExecMainExitTimestampMonotonic"
 	var timing bpnBootUnitTiming
 	node := test.nodes[0]
+	expectedBoot := node.boot
+	if test.additionalTargetBootsAllowed(0) {
+		var err error
+		expectedBoot, err = node.host.BootID(ctx, sbrparams.BPNHostCall)
+		if err != nil {
+			return timing, err
+		}
+		if expectedBoot == "" {
+			return timing, fmt.Errorf(
+				"node %s returned an empty boot ID before systemd timing reads",
+				node.initial.Name,
+			)
+		}
+	}
 	unit, err := bpnSystemdProperties(ctx, node, test.bootUnit, startProperty, exitProperty)
 	if err != nil {
 		return timing, err
@@ -108,8 +122,13 @@ func (test *bpnFixture) readBootUnitTiming(ctx context.Context) (bpnBootUnitTimi
 	if err != nil {
 		return timing, err
 	}
-	if boot != node.boot {
-		return timing, bpnPermanentError{fmt.Errorf("node %s rebooted during the systemd timing check", node.initial.Name)}
+	if test.additionalTargetBootsAllowed(0) && (boot == "" || boot != expectedBoot) {
+		return timing, fmt.Errorf("node %s rebooted during the systemd timing check", node.initial.Name)
+	}
+	if boot != expectedBoot {
+		return timing, bpnPermanentError{
+			fmt.Errorf("node %s rebooted during the systemd timing check", node.initial.Name),
+		}
 	}
 
 	return timing, nil

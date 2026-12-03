@@ -48,40 +48,45 @@ type bpnBootSample struct {
 }
 
 type bpnFixture struct {
-	caseID                string
-	recoveryPeriod        time.Duration
-	bootUnit              string
-	watcherGroupSize      int64
-	oosTaintPolicy        string
-	nhcUnhealthyDuration  time.Duration
-	ctx                   context.Context
-	nodes                 []*bpnNode
-	name                  string
-	config, template, nhc *unstructured.Unstructured
-	namespace             *corev1.Namespace
-	requests              []*unstructured.Unstructured
-	crRecorder            *helpers.ObjectRecorder[*unstructured.Unstructured]
-	podRecorder           *helpers.ObjectRecorder[*corev1.Pod]
-	workload              *corev1.Pod
-	faults                []*sbrutils.BlockNetworkFault
-	journalFaults         []*bpnOwnedJournalFault
-	nhcRequests           map[types.UID]bool
-	networks              []sbrutils.BlockNetwork
-	baseline              time.Time
-	samplingCancel        context.CancelFunc
-	samplingDone          chan struct{}
-	mu                    sync.Mutex
-	samples               []bpnBootSample
-	labelsAdded           bool
-	adminAdded            bool
-	hostSettings          *bpnHostSettings
-	cleaning              bool
-	prepared              bool
-	disrupted             bool
-	faultNodes            map[*sbrutils.BlockNetworkFault]int
-	healthFaults          map[int]sbrutils.BlockFaultEvidence
-	released              map[types.UID]time.Time
-	quietSince            time.Time
+	probeOnly                  bool
+	allowAdditionalTargetBoots bool
+	writers                    map[int]*bpnWriterProgress
+	assignedProbe              *bpnWatcherProbe
+	caseID                     string
+	recoveryPeriod             time.Duration
+	bootUnit                   string
+	watcherGroupSize           int64
+	peerOOSDelay               time.Duration
+	nhcHealthyDelay            time.Duration
+	nhcUnhealthyDuration       time.Duration
+	ctx                        context.Context
+	nodes                      []*bpnNode
+	name                       string
+	config, template, nhc      *unstructured.Unstructured
+	namespace                  *corev1.Namespace
+	requests                   []*unstructured.Unstructured
+	crRecorder                 *helpers.ObjectRecorder[*unstructured.Unstructured]
+	podRecorder                *helpers.ObjectRecorder[*corev1.Pod]
+	workload                   *corev1.Pod
+	faults                     []*sbrutils.BlockNetworkFault
+	journalFaults              []*bpnOwnedJournalFault
+	nhcRequests                map[types.UID]bool
+	networks                   []sbrutils.BlockNetwork
+	baseline                   time.Time
+	samplingCancel             context.CancelFunc
+	samplingDone               chan struct{}
+	mu                         sync.Mutex
+	samples                    []bpnBootSample
+	labelsAdded                bool
+	adminAdded                 bool
+	hostSettings               *bpnHostSettings
+	cleaning                   bool
+	prepared                   bool
+	disrupted                  bool
+	faultNodes                 map[*sbrutils.BlockNetworkFault]int
+	healthFaults               map[int]sbrutils.BlockFaultEvidence
+	released                   map[types.UID]time.Time
+	quietSince                 time.Time
 }
 
 func bpnResource(kind string) dynamic.ResourceInterface {
@@ -98,7 +103,8 @@ func newBPNFixture(caseID string) *bpnFixture {
 	test := &bpnFixture{
 		ctx: context.Background(), caseID: caseID, recoveryPeriod: sbrparams.BPNRecoveryPeriod,
 		nhcUnhealthyDuration: sbrparams.BPNNHCUnhealthyDuration,
-		name:                 "sbr-bpn-" + strings.ToLower(strings.TrimPrefix(caseID, "RHWA-2092-")),
+		nhcHealthyDelay:      sbrparams.BPNNHCHealthyDelay, peerOOSDelay: sbrparams.BPNPeerOOSDelay,
+		name: "sbr-bpn-" + strings.ToLower(strings.TrimPrefix(caseID, "RHWA-2092-")),
 	}
 	DeferCleanup(test.cleanup)
 
@@ -182,9 +188,9 @@ func (test *bpnFixture) prepareNodesAndCreateSBRConfig() {
 		Expect(unstructured.SetNestedField(test.config.Object, test.watcherGroupSize, "spec", "watcherGroupSize")).
 			To(Succeed(), "The test must set the watcher group size")
 	}
-	if test.oosTaintPolicy != "" {
-		Expect(unstructured.SetNestedField(test.config.Object, test.oosTaintPolicy, "spec", "oosTaintPolicy")).
-			To(Succeed(), "The test must set the requested OutOfService policy")
+	if test.peerOOSDelay != sbrparams.BPNPeerOOSDelay {
+		Expect(unstructured.SetNestedField(test.config.Object, test.peerOOSDelay.String(), "spec", "peerOOSDelay")).
+			To(Succeed(), "The test must store the selected peer OOS delay")
 	}
 	expectedConfigSpec, _, err := unstructured.NestedMap(test.config.Object, "spec")
 	Expect(err).NotTo(HaveOccurred())
@@ -194,6 +200,11 @@ func (test *bpnFixture) prepareNodesAndCreateSBRConfig() {
 		"BlockPerNode configuration must accept the proposed API")
 	test.config = test.readAndAssertStoredSpec(
 		test.config, expectedConfigSpec, bpnResource("storagebasedremediationconfigs"))
+	DeferCleanup(func() {
+		if !test.prepared && CurrentSpecReport().Failed() {
+			test.reportDaemonSetCreationEvents()
+		}
+	})
 }
 
 func (test *bpnFixture) selectWorkersAndPrepareHostAccess() {
@@ -306,7 +317,8 @@ func (test *bpnFixture) readAndAssertStoredSpec(object *unstructured.Unstructure
 		Expect(err).NotTo(HaveOccurred())
 		Expect(found).To(BeTrue(), "%s must preserve spec.%s", object.GetKind(), field)
 		switch field {
-		case "ioTimeout", "totalOutageGracePeriod", "autonomousRebootRecoveryPeriod", "healthyDelay", "bootUnitTimeout":
+		case "ioTimeout", "totalOutageGracePeriod", "autonomousRebootRecoveryPeriod",
+			"healthyDelay", "bootUnitTimeout", "peerOOSDelay":
 			actualText, actualIsString := actual.(string)
 			Expect(actualIsString).To(BeTrue(), "%s spec.%s must be a duration string", object.GetKind(), field)
 			expectedText, expectedIsString := value.(string)
@@ -345,6 +357,10 @@ func (test *bpnFixture) skipIfRemediationConflicts() {
 			continue
 		}
 		for _, object := range existing.Items {
+			if resource.resource == "storagebasedremediationconfigs" {
+				Skip(fmt.Sprintf("BLOCKED: existing SBR configuration %s/%s UID %s deletionTimestamp=%v",
+					object.GetNamespace(), object.GetName(), object.GetUID(), object.GetDeletionTimestamp()))
+			}
 			// An unselected configuration can select any worker. Do not modify it to make this test eligible.
 			if test.policySelectsWorkers(&object) {
 				Skip(fmt.Sprintf("BLOCKED: existing %s %s can act on a selected worker", resource.resource, object.GetName()))
@@ -377,7 +393,8 @@ func (test *bpnFixture) requireWatchdogDeviceAndTimeout(node *bpnNode) {
 		"sudo sh -c 'test -c /dev/watchdog && cat /sys/class/watchdog/watchdog0/timeout'")
 	if err != nil {
 		Skip(fmt.Sprintf("BLOCKED: Node %s needs /dev/watchdog and a readable sysfs timeout after SBR agent startup: %v",
-			node.initial.Name, err))
+			node.initial.Name, err),
+		)
 	}
 
 	seconds, err := strconv.Atoi(strings.TrimSpace(output))
@@ -452,7 +469,7 @@ func (test *bpnFixture) createNHCAndSBRTemplate(paused, targetOnly bool) {
 	)).To(Succeed())
 	test.nhc = buildNHC(test.name)
 	_ = unstructured.SetNestedField(test.nhc.Object, minHealthy, "spec", "minHealthy")
-	_ = unstructured.SetNestedField(test.nhc.Object, sbrparams.BPNNHCHealthyDelay.String(), "spec", "healthyDelay")
+	_ = unstructured.SetNestedField(test.nhc.Object, test.nhcHealthyDelay.String(), "spec", "healthyDelay")
 	_ = unstructured.SetNestedField(test.nhc.Object, map[string]interface{}{
 		"matchLabels": selector,
 	}, "spec", "selector")
@@ -488,11 +505,11 @@ func (test *bpnFixture) createNHCAndSBRTemplate(paused, targetOnly bool) {
 	}
 }
 
-func (test *bpnFixture) checkAgentAndReporterReadiness(ctx context.Context) error {
-	return test.checkAgentAndReporterState(ctx, nil, false)
+func (test *bpnFixture) checkAgentReadiness(ctx context.Context) error {
+	return test.checkAgentState(ctx, nil, false)
 }
 
-func (test *bpnFixture) checkAgentAndReporterState(
+func (test *bpnFixture) checkAgentState(
 	ctx context.Context, runningTargetContainers map[string]bool, targetStorageUnhealthy bool,
 ) error {
 	pods, err := APIClient.CoreV1Interface.Pods(medik8sparams.OperatorNs).List(ctx,
@@ -519,36 +536,22 @@ func (test *bpnFixture) checkAgentAndReporterState(
 func bpnCheckNodeOperands(
 	pods []corev1.Pod, configName, nodeName string, runningContainers map[string]bool, storageUnhealthy bool,
 ) error {
-	agent, reporter := false, false
 	for index := range pods {
 		pod := &pods[index]
-		if !bpnSelectedPod(pod, configName, nodeName) {
+		if !bpnSelectedAgentPod(pod, configName, nodeName) {
 			continue
 		}
-		allowUnreadyAgent := storageUnhealthy && bpnSelectedAgentPod(pod, configName, nodeName)
-		if !bpnOperandPodMatchesExpectedState(pod, runningContainers, allowUnreadyAgent) {
-			continue
-		}
-		for _, container := range pod.Spec.Containers {
-			if strings.Contains(container.Name, "reporter") {
-				reporter = true
-			}
-			if container.Name == sbrparams.AgentContainerName {
-				agent = true
-			}
+		if bpnOperandPodMatchesExpectedState(pod, runningContainers, storageUnhealthy) {
+			return nil
 		}
 	}
-	if !agent || !reporter {
-		agentState := "Ready"
-		if storageUnhealthy {
-			agentState = "Running"
-		}
-
-		return fmt.Errorf("node %s requires a %s agent and Ready reporter, agent=%t reporter=%t",
-			nodeName, agentState, agent, reporter)
+	agentState := "Ready"
+	if storageUnhealthy {
+		agentState = "Running"
 	}
 
-	return nil
+	return fmt.Errorf("node %s requires a %s agent",
+		nodeName, agentState)
 }
 
 func bpnOperandPodMatchesExpectedState(
@@ -676,9 +679,17 @@ func (test *bpnFixture) reconcileNHCPause(ctx context.Context, paused bool) erro
 	return fmt.Errorf("NHC phase %q has not reached the requested pause state", phase)
 }
 
-func (test *bpnFixture) waitForAgentReporterAndStorageReadiness() {
+func (test *bpnFixture) waitForAgentAndStorageReadiness() {
+	if test.writerChecksRequired() {
+		test.waitForWriterProgress()
+	}
+	if test.probeOnly {
+		test.waitForHealthyStorage()
+
+		return
+	}
 	test.waitForAPICheck(
-		sbrparams.BPNAgentReady, "Each selected Node must run an agent and reporter", test.checkAgentAndReporterReadiness)
+		sbrparams.BPNAgentReady, "Each selected Node must run an agent", test.checkAgentReadiness)
 	test.waitForHealthyStorage()
 	// The agent can create /dev/watchdog by loading softdog during startup.
 	for _, node := range test.nodes {

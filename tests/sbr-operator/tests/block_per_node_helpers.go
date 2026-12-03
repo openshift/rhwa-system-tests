@@ -53,6 +53,7 @@ func (test *bpnFixture) deleteAgentPodByUID(original *corev1.Pod) {
 
 func (test *bpnFixture) waitForReadyReplacementAndHealthyStorage(original *corev1.Pod) {
 	uid := original.UID
+	originalWriter := test.writers[0]
 	test.waitForAPICheck(sbrparams.BPNAgentReady, "A new Ready agent must replace the Pod",
 		func(ctx context.Context) error {
 			pod, err := test.findTargetAgentPod(ctx)
@@ -77,6 +78,24 @@ func (test *bpnFixture) waitForReadyReplacementAndHealthyStorage(original *corev
 				return fmt.Errorf("replacement must restore False storage health")
 			}
 
+			if test.assignedProbe != nil {
+				if err := test.checkReplacementAssignment(ctx, test.assignedProbe); err != nil {
+					return err
+				}
+			}
+			if originalWriter != nil {
+				_, claim, claimErr := test.resolveWriter(ctx, 0)
+				if claimErr != nil {
+					return claimErr
+				}
+				if claim.UID == originalWriter.claim.UID {
+					return fmt.Errorf("the replacement writer requires a different claim UID")
+				}
+			}
+			if err := test.refreshWriterProgress(ctx, 0); err != nil {
+				return err
+			}
+
 			return test.checkRecordedBootIDsUnchanged(test.baseline)
 		})
 	test.assertCurrentHostBootIDsMatch()
@@ -84,6 +103,9 @@ func (test *bpnFixture) waitForReadyReplacementAndHealthyStorage(original *corev
 
 func (test *bpnFixture) waitForHealthyStorageAndAPIByDeadline(start, deadline time.Time) time.Time {
 	GinkgoHelper()
+	if test.recoveryWriterChecksRequired() {
+		test.resetWriterProgress()
+	}
 	var confirmed time.Time
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
@@ -105,10 +127,14 @@ func (test *bpnFixture) waitForHealthyStorageAndAPIByDeadline(start, deadline ti
 		if !freshFalse {
 			return false, nil
 		}
+		if err := test.refreshWriterProgress(call); err != nil {
+			return false, nil
+		}
 		confirmed = time.Now()
 
 		return true, nil
-	})
+	},
+	)
 	if err != nil {
 		Fail("INCONCLUSIVE: fresh healthy storage and API transport did not fit the fixed recovery window")
 	}
@@ -123,6 +149,7 @@ func (test *bpnFixture) checkStorageHealthAndAPIAccessUntil(from, deadline time.
 	defer ticker.Stop()
 	recoveryErr := errors.New("worker recovery has not been checked")
 	for {
+		Expect(test.checkWriterProgress()).To(Succeed(), "The writer must complete fresh I/O throughout storage recovery")
 		if err := test.checkRecordedNodeStorageHealth(corev1.ConditionFalse, from, time.Now(), 0); err != nil {
 			Fail("INCONCLUSIVE: the short recovery interval was not continuously healthy: " + err.Error())
 		}
@@ -169,7 +196,8 @@ func (test *bpnFixture) waitForReadyNodesWithExpectedBootIDs() {
 				if !ready {
 					return fmt.Errorf("node %s is not Ready", node.initial.Name)
 				}
-				if current.Status.NodeInfo.BootID != node.boot {
+				if current.Status.NodeInfo.BootID == "" ||
+					(!test.additionalTargetBootsAllowed(index) && current.Status.NodeInfo.BootID != node.boot) {
 					return fmt.Errorf("node %s API boot ID must match actual host boot ID", node.initial.Name)
 				}
 			}

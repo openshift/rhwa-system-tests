@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/medik8s/system-tests/tests/internal/labels"
@@ -23,40 +24,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		labels.DisruptionDestructive, labels.PlatformAny, labels.FrequencyWeekly), func() {
 		It("RHWA-2092-02 API loss with healthy storage - No worker reboots", reportxml.ID("RHWA-2092-02"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-02")
-
-			By("Complete the baseline and confirm that all observers are ready.")
-			test.prepareNodesAndCreateSBRConfig()
-			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
-			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-			By("Block API access on one worker. Confirm transport failure while storage remains healthy.")
-			targetFault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockAPILoss, false)
-			test.applyAndConfirmNetworkFault(targetFault)
-
-			By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for 300 seconds.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-			By("Restore the first worker's API access before the all-worker fault.")
-			test.removeNetworkFault(targetFault)
-			test.waitForWorkerRecovery(corev1.ConditionFalse)
-
-			By("Block API access on all selected workers. Confirm each transport failure.")
-			test.applyAndConfirmNetworkFault(targetFault)
-			for _, index := range test.peerIndices() {
-				fault := test.prepareAndTrackNetworkFault(index, sbrutils.BlockAPILoss, false)
-				test.applyAndConfirmNetworkFault(fault)
-			}
-
-			By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for another 300 seconds.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-			By("Restore API access on all workers. Require full worker recovery.")
-			test.removeTrackedNetworkFaults()
-			test.waitForWorkerRecovery(corev1.ConditionFalse)
-
-			By("Observe POST_RESTORE before common cleanup.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+			test.runBPN02()
 		})
 		It("RHWA-2092-03 Broad storage loss - NHC remediates only one worker", reportxml.ID("RHWA-2092-03"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-03")
@@ -64,7 +32,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete the baseline with active NHC, minHealthy=N-1, and a Pod on the target.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
@@ -159,7 +127,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.waitForCompleteAPIHistory(test.baseline, time.Now(), false)
 			Expect(check()).To(Succeed(), "Peer requests and further reboots must remain absent through restoration")
 		})
-		It("RHWA-2092-04 Combined outage with OnTimeout - Autonomous reboot and OutOfService at expiry", reportxml.ID("RHWA-2092-04"), FlakeAttempts(1), func() {
+		It("RHWA-2092-04 Combined outage - Autonomous reboot and peer OutOfService during API loss", reportxml.ID("RHWA-2092-04"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-04")
 			test.watcherGroupSize = 1
 			test.enableBootUnit()
@@ -168,10 +136,12 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.prepareNodesAndCreateSBRConfig()
 			Expect(bpnOutOfService(test.nodes[0].initial)).To(BeEmpty(), "The target must start without an OutOfService taint")
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
+			probe := test.prepareWatcherProbe()
+			test.assignedProbe = probe
+			Expect(test.checkRemoteWatcherPaths(probe)).To(Succeed(), "The assigned remote watcher must read the probe and reach the API")
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.requireKnownHistoryAndObserveRecovery()
-			originalBoot := test.nodes[0].boot
 			test.requireInstalledBootUnit()
 
 			By("Prepare persistent storage-loss and API-loss rules on the target.")
@@ -180,6 +150,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 
 			By("Block the target API first. Then block its storage and confirm both faults.")
 			test.applyAndConfirmNetworkFault(api)
+			Expect(test.checkRemoteWatcherPaths(probe)).To(Succeed(), "The remote watcher must retain probe and API access during target API loss")
 			test.waitForHealthyStorage(0)
 			test.assertCurrentHostBootIDsMatch(0)
 			test.waitForCompleteAPIHistory(test.baseline, time.Now(), false)
@@ -189,12 +160,12 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			combinedOutageAt := storage.Evidence().ActiveAt
 
 			By("Require SBRStorageUnhealthy=True and the NHC-owned SBR CR for the target.")
-			test.waitForStorageUnhealthy(0)
-			request, requestCreatedAt := test.waitForNHCOwnedSBRCR()
+			unhealthyAt := test.waitForRecordedStorageUnhealthy(combinedOutageAt)
+			request, requestCreatedAt := test.waitForRecordedNHCOwnedSBRCR(combinedOutageAt, unhealthyAt.Add(sbrparams.BPNRequestCreate))
 
 			By("Observe an actual changed host boot ID within REBOOT.")
-			targetBoot, rebootObservedAt := test.waitForTargetHostBootIDChange(combinedOutageAt)
-			test.nodes[0].boot = targetBoot
+			test.nodes[0].boot, _ = test.waitForTargetHostBootIDChange(combinedOutageAt)
+			test.allowAdditionalTargetBoots = true
 
 			By("Check that the boot service expires and kubelet starts while target API access remains blocked.")
 			api.SetNamespacePIDs(nil)
@@ -215,8 +186,9 @@ var _ = Describe("SBR BlockPerNode", Serial,
 				}
 			}
 
-			By("Require OutOfService and policy success at reboot grace expiry without valid boot evidence.")
-			result := test.waitForOnTimeoutWithoutBootEvidence(request, requestCreatedAt, originalBoot)
+			By("Require peer acceptance and timed OutOfService while the target API remains blocked.")
+			test.waitForPeerAcceptance(request, requestCreatedAt)
+			result := test.waitForOOSPolicySuccess(request, requestCreatedAt)
 
 			By("Require removal of the original Pod while target API access remains blocked.")
 			test.waitForOriginalWorkloadEviction(result)
@@ -224,9 +196,6 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Keep both faults active for NO_REBOOT. Require unchanged peer boot IDs and restrictions.")
 			peers := test.peerIndices()
 			check := func() error {
-				if err := test.checkRecordedBootIDsUnchanged(rebootObservedAt, 0); err != nil {
-					return err
-				}
 				if err := test.checkRecordedBootIDsUnchanged(test.baseline, peers...); err != nil {
 					return err
 				}
@@ -236,7 +205,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.observeInterval(sbrparams.BPNNoReboot, test.baseline, check)
 			test.assertNetworkFaultsPersistAfterReboot(storage, api)
 			Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
-				if _, err := test.getAndCheckSBRCR(ctx, request); err != nil {
+				if err := test.checkLiveRequestIdentity(ctx, request); err != nil {
 					return err
 				}
 				node, err := test.getNode(ctx, 0)
@@ -261,32 +230,11 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Observe POST_RESTORE before common cleanup.")
 			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
 			test.waitForCompleteAPIHistory(test.baseline, time.Now(), false)
-			Expect(check()).To(Succeed(), "No peer may receive a request or restriction, and no further reboot may occur")
+			Expect(check()).To(Succeed(), "Peer boot IDs and restrictions must remain unchanged, with no peer request")
 		})
 		It("RHWA-2092-05 One worker loses cluster communication - No worker reboots", reportxml.ID("RHWA-2092-05"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-05")
-
-			By("Complete the baseline and confirm all observers are ready.")
-			test.prepareNodesAndCreateSBRConfig()
-			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
-			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-			By("Prepare the singleton-isolation rules with explicit storage and SSH exceptions.")
-			fault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockSingletonIsolation, false)
-
-			By("Activate the rules. Confirm blocked API and peer transport from worker A.")
-			test.applyAndConfirmNetworkFault(fault)
-
-			By("Observe actual host boot IDs and target CR events for NO_REBOOT.")
-			test.observeNoRebootWithoutRequests()
-
-			By("Remove the isolation rules. Require restored connections and False storage health.")
-			test.removeTrackedNetworkFaults()
-			test.waitForHealthyStorage()
-
-			By("Observe POST_RESTORE before common cleanup.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+			test.runBPN05()
 		})
 		It("RHWA-2092-06 One worker loses storage - NHC requests reboot and SBR evicts the Pod", reportxml.ID("RHWA-2092-06"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-06")
@@ -294,7 +242,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete the baseline. Start CR, Node, host, and workload observers before the fault.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
@@ -339,13 +287,17 @@ var _ = Describe("SBR BlockPerNode", Serial,
 
 		It("RHWA-2092-07 Kernel panic - A watcher reports storage failure and SBR evicts the Pod", reportxml.ID("RHWA-2092-07"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-07")
+			test.nhcHealthyDelay = sbrparams.BPNCrashHealthyDelay
 			test.watcherGroupSize = 1
 
 			By("Complete the baseline with active NHC, one target per watcher group, and a Pod on the target.")
 			test.prepareNodesAndCreateSBRConfig()
 			Expect(bpnOutOfService(test.nodes[0].initial)).To(BeEmpty(), "The target must start without an OutOfService taint")
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
+			probe := test.prepareWatcherProbe()
+			test.assignedProbe = probe
+			Expect(test.checkRemoteWatcherPaths(probe)).To(Succeed(), "The assigned remote watcher must read the probe and reach the API")
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
@@ -369,7 +321,6 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.assertCurrentHostBootIDsMatch(0)
 			Expect(test.checkNoSBRsOrRestrictionChanges(test.baseline)).To(Succeed(),
 				"Workers must retain baseline restrictions and receive no SBR CR before the crash")
-			originalBoot := test.nodes[0].boot
 			from := time.Now()
 			// SysRq triggers a kernel panic. A changed boot ID establishes a reboot. The reset mechanism requires separate evidence.
 			_, triggerErr := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo sh -c 'echo c > /proc/sysrq-trigger'")
@@ -377,6 +328,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 
 			By("Observe a changed actual host boot ID within REBOOT.")
 			test.nodes[0].boot, _ = test.waitForTargetHostBootIDChange(from)
+			test.allowAdditionalTargetBoots = true
 
 			By("Restore the saved settings after the target returns.")
 			Expect(test.restoreHostSettings()).To(Succeed(), "The target must restore its original SysRq settings")
@@ -402,8 +354,6 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.assertPeerHostBootIDsUnchanged()
 			Expect(test.checkNoSBRsOrRestrictionChanges(test.baseline, test.peerIndices()...)).To(Succeed(),
 				"Peer workers must retain baseline restrictions and receive no SBR CR")
-			Expect(test.checkRecordedTargetBootChange(test.baseline, originalBoot)).To(Succeed(),
-				"The target must have only one observed boot change")
 			Expect(bpnCheckCrashRequestLifetime(test.crRecorder.Snapshot().Observations, test.nodes[0].initial,
 				request, test.baseline, from)).To(Succeed(),
 				"The target must receive only the original NHC request, and NHC must remove it")
@@ -412,73 +362,11 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		})
 		It("RHWA-2092-08 Planned agent Pod replacement - The host does not reboot", reportxml.ID("RHWA-2092-08"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-08")
-
-			By("Complete the baseline and confirm observers are ready.")
-			test.prepareNodesAndCreateSBRConfig()
-			test.createPausedNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
-			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-			By("Record the target agent Pod UID and all host boot IDs.")
-			var original *corev1.Pod
-			Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
-				var err error
-				original, err = test.findTargetAgentPod(ctx)
-
-				return err
-			})).To(Succeed())
-			test.assertCurrentHostBootIDsMatch()
-
-			By("Delete only the target agent Pod through normal Kubernetes deletion.")
-			test.deleteAgentPodByUID(original)
-
-			By("Require a different agent Pod UID on the same target Node within AGENT_READY.")
-			test.waitForReadyReplacementAndHealthyStorage(original)
-
-			By("Require the replacement agent to become Ready and the target storage condition to be False.")
-			test.waitForHealthyStorage()
-
-			By("Continue unchanged-host-boot observation for NO_REBOOT after the replacement becomes Ready.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-			By("Complete common cleanup.")
+			test.runBPN08()
 		})
 		It("RHWA-2092-09 Kubelet stops with healthy storage - The host does not reboot", reportxml.ID("RHWA-2092-09"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-09")
-
-			By("Complete the baseline and confirm observers are ready.")
-			test.prepareNodesAndCreateSBRConfig()
-			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
-			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-			By("Stop target kubelet through SSH.")
-			settings := &bpnHostSettings{host: test.nodes[0].host, kubeletStopped: true}
-			test.hostSettings = settings
-			test.disrupted = true
-			_, err := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl stop kubelet")
-			AddReportEntry("kubelet-stop-command", fmt.Sprint(err))
-
-			By("Confirm systemctl is-active kubelet reports inactive.")
-			state := test.runHost("systemctl is-active kubelet || test \"$(systemctl is-active kubelet)\" = inactive")
-			Expect(state).To(ContainSubstring("inactive"))
-
-			By("Hold kubelet inactive for NO_REBOOT. Continue host boot-ID and API observations.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-			By("Start kubelet through SSH. Confirm that it is active.")
-			Eventually(func() error {
-				_, startErr := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl start kubelet && systemctl is-active --quiet kubelet")
-
-				return startErr
-			}, sbrparams.BPNRelease, sbrparams.BPNPoll).Should(Succeed())
-			settings.kubeletStopped = false
-
-			By("Require the Node to return Ready. Observe POST_RESTORE.")
-			test.waitForReadyNodesWithExpectedBootIDs()
-			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
-
-			By("Complete common cleanup.")
+			test.runBPN09()
 		})
 		It("RHWA-2092-10 Peer storage timeouts - Peers still process the target request", reportxml.ID("RHWA-2092-10"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-10")
@@ -486,7 +374,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete the baseline with active target-only NHC and a Pod on the target.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveTargetOnlyNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
@@ -496,6 +384,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			for _, index := range peers {
 				peerFaults = append(peerFaults, test.prepareAndTrackNetworkFault(index, sbrutils.BlockStorageTimeout, false))
 			}
+			peerFaultsFrom := time.Now()
 			for _, fault := range peerFaults {
 				test.applyAndConfirmNetworkFault(fault)
 			}
@@ -517,7 +406,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Confirm that all storage faults persist and the peer agents continue to run.")
 			test.assertNetworkFaultsPersistAfterReboot(targetFault)
 			test.assertNetworkFaultsPersistAfterReboot(peerFaults...)
-			test.assertPeerAgentsKeepRunningWithoutRestart(requestCreatedAt, time.Now())
+			test.assertPeerAgentsKeepRunningWithoutRestart(peerFaultsFrom, time.Now())
 			Expect(test.checkRecordedNodeStorageHealth(corev1.ConditionTrue, requestCreatedAt, time.Now(), peers...)).
 				To(Succeed(), "All peer Nodes must remain storage-unhealthy through request completion")
 			test.assertPeerHostBootIDsUnchanged()
@@ -533,42 +422,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 		})
 		It("RHWA-2092-11 Worker group partition with healthy storage - No worker reboots", reportxml.ID("RHWA-2092-11"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-11")
-
-			By("Complete the baseline and confirm observers are ready.")
-			test.prepareNodesAndCreateSBRConfig()
-			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
-			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
-
-			By("Prepare rules for both directions of the worker-group partition.")
-			faults := []*sbrutils.BlockNetworkFault{test.prepareAndTrackNetworkFault(0, sbrutils.BlockGroupPartition, false)}
-			// The peers keep their connections to each other.
-			for _, index := range test.peerIndices() {
-				network := test.networks[index]
-				network.Peers = nil
-				for _, address := range test.nodes[0].initial.Status.Addresses {
-					if address.Type == corev1.NodeInternalIP || address.Type == corev1.NodeExternalIP {
-						network.Peers = append(network.Peers, address.Address)
-					}
-				}
-				test.networks[index] = network
-				faults = append(faults, test.prepareAndTrackNetworkFault(index, sbrutils.BlockGroupPartition, false))
-			}
-
-			By("Activate all rules. Confirm blocked cross-group transport and retained API transport.")
-			for _, fault := range faults {
-				test.applyAndConfirmNetworkFault(fault)
-			}
-
-			By("Observe all selected Nodes for NO_REBOOT after the last rule becomes active.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
-
-			By("Remove all partition rules. Confirm cross-group transport returns.")
-			test.removeTrackedNetworkFaults()
-			test.waitForHealthyStorage()
-
-			By("Observe POST_RESTORE before common cleanup.")
-			test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+			test.runBPN11()
 		})
 		It("RHWA-2092-15A Held Pod during cleanup - CR deletion releases SBR restrictions", reportxml.ID("RHWA-2092-15A"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-15A")
@@ -576,7 +430,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete the baseline with active NHC and a Pod on the target. Add the test finalizer.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.addWorkloadHoldFinalizer()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
@@ -590,42 +444,25 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.waitForStorageUnhealthy(0)
 			request, requestCreatedAt := test.waitForNHCOwnedSBRCR()
 
-			By("Require OutOfService and policy success while cleanup is Observing.")
-			originalBoot := test.nodes[0].boot
-			result := test.waitForOOSPolicySuccess(request, requestCreatedAt)
-			Expect(bpnCheckOriginalRequestBoot(result.result, originalBoot)).To(Succeed())
-			Expect(bpnRetainedCleanupHistory(test.crRecorder.Snapshot().Observations, request, result.deadline)).To(Succeed())
+			By("Require the target reboot and confirmed OutOfService while the original Pod remains held.")
+			test.waitForRequestedTargetBoot(request, requestCreatedAt, test.baseline)
+			result := test.waitForOOSConfirmation(request, requestCreatedAt)
+			test.assertPeerHostBootIDsUnchanged()
+			test.assertNetworkFaultsPersistAfterReboot(fault)
 
-			By("Pause NHC creation. Delete the CR while cleanup is Observing and before its deadline.")
+			By("Pause NHC creation and delete the CR before the five-minute observation period ends.")
 			test.setNHCRequestCreationPaused(true)
-			Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
-				current, err := test.getAndCheckSBRCR(ctx, request)
-				if err != nil {
-					return err
-				}
-				phase, _, err := unstructured.NestedString(current.Object, "status", "cleanup", "phase")
-				if err != nil {
-					return err
-				}
-				if phase != "Observing" {
-					return fmt.Errorf("CR %s must still be Observing, got %q", request.GetUID(), phase)
-				}
-
-				return test.checkWorkloadPodTerminatingWithFinalizer(ctx)
-			})).To(Succeed())
+			Expect(test.callAPIWithNodeIdentityChecks(test.checkWorkloadPodTerminatingWithFinalizer)).To(Succeed())
 			Expect(time.Now()).To(BeTemporally("<", result.deadline))
 			test.deleteSBRAndWaitForBaselineRestrictions(request)
 
 			By("Require CR removal and restriction release before the deadline while the original Pod remains held.")
-			Expect(time.Now()).To(BeTemporally("<", result.deadline))
+			releasedAt := time.Now()
+			Expect(releasedAt).To(BeTemporally("<", result.deadline))
+			test.waitForCompleteAPIHistory(requestCreatedAt, releasedAt, false)
+			Expect(test.checkEarlyDeletionHistory(request, result)).To(Succeed())
 			Expect(test.callAPIWithNodeIdentityChecks(test.checkWorkloadPodTerminatingWithFinalizer)).
 				To(Succeed(), "The original Pod must still be held after CR deletion and release")
-
-			By("Confirm the target reboot and the unchanged peer boot IDs.")
-			test.nodes[0].boot, _ = test.waitForTargetHostBootIDChange(requestCreatedAt)
-			test.assertBootUnchangedBeforeRequest(originalBoot, test.baseline, requestCreatedAt)
-			test.assertPeerHostBootIDsUnchanged()
-			test.assertNetworkFaultsPersistAfterReboot(fault)
 
 			By("Restore target storage and remove the test Pod finalizer. Require full worker recovery.")
 			test.removeNetworkFault(fault)
@@ -638,7 +475,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete the baseline with active NHC and a Pod on the target. Add the test finalizer.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.addWorkloadHoldFinalizer()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
@@ -646,9 +483,11 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Request normal Pod deletion and confirm that the original Pod remains with its finalizer.")
 			test.deleteWorkloadPodAndWaitForFinalizerHold()
 
-			By("Add the administrator cordon and both taints. Check that the agents and reporters remain available.")
+			By("Add the administrator cordon and both taints. Check that the agents remain available.")
 			Expect(test.setAdministratorCordonAndTaints(true)).To(Succeed())
-			test.waitForAPICheck(sbrparams.BPNAgentReady, "Agents and reporters must tolerate existing OutOfService", test.checkAgentAndReporterReadiness)
+			test.waitForAPICheck(sbrparams.BPNAgentReady,
+				"Agents must tolerate existing OutOfService", test.checkAgentReadiness,
+			)
 			test.assertCurrentHostBootIDsMatch()
 
 			By("Reject target storage traffic. Require unhealthy storage and an NHC-owned CR.")
@@ -657,35 +496,17 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.waitForStorageUnhealthy(0)
 			request, requestCreatedAt := test.waitForNHCOwnedSBRCR()
 
-			By("Require a host reboot and policy success before the cleanup deadline while the Pod remains held.")
+			By("Require the target reboot and timed policy success with the administrator's OutOfService taint.")
 			test.waitForRequestedTargetBoot(request, requestCreatedAt, test.baseline)
 			test.assertPeerHostBootIDsUnchanged()
-			result := test.waitForOOSPolicySuccess(request, requestCreatedAt)
-			Expect(result.publishedAt).To(BeTemporally("<", result.deadline))
-			Expect(test.callAPIWithNodeIdentityChecks(test.checkWorkloadPodTerminatingWithFinalizer)).To(Succeed())
+			result := test.waitForOOSConfirmation(request, requestCreatedAt)
+			Expect(test.waitForTerminalCleanup(request, result)).To(Equal(bpnWaitCompletedReason),
+				"The original Pod retains its finalizer through the OOS deadline")
 			test.assertNetworkFaultsPersistAfterReboot(fault)
 
-			By("Keep the Pod held through the deadline. Require Incomplete or Unknown cleanup.")
-			test.waitUntil(result.deadline)
-			Expect(test.callAPIWithNodeIdentityChecks(test.checkWorkloadPodTerminatingWithFinalizer)).
-				To(Succeed(), "The same finalizer-held Pod must remain at cleanup expiry")
-			test.waitForTerminalCleanup(request, result)
-			Expect(bpnRetainedCleanupHistory(test.crRecorder.Snapshot().Observations, request, result.deadline)).To(Succeed())
-			Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
-				current, err := test.getAndCheckSBRCR(ctx, request)
-				if err != nil {
-					return err
-				}
-				phase, _, err := unstructured.NestedString(current.Object, "status", "cleanup", "phase")
-				if err != nil {
-					return err
-				}
-				if phase != "Incomplete" && phase != "Unknown" {
-					return fmt.Errorf("CR %s must report Incomplete or Unknown cleanup with a held Pod, got %q", request.GetUID(), phase)
-				}
-
-				return nil
-			})).To(Succeed())
+			By("Require the original Pod to remain held and the peer to report its workload observation.")
+			Expect(test.callAPIWithNodeIdentityChecks(test.checkWorkloadPodTerminatingWithFinalizer)).To(Succeed())
+			test.waitForRetainedPodEvent(request, result)
 
 			By("Pause NHC creation and delete the CR while the original Pod and administrator restrictions remain.")
 			test.setNHCRequestCreationPaused(true)
@@ -706,7 +527,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete the baseline with active NHC and a Pod on the target.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
@@ -745,13 +566,14 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete the baseline with active target-only NHC and a Pod on the target.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveTargetOnlyNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
 			By("Block writes to every peer journal directory. Confirm the peer write failures.")
 			peers := test.peerIndices()
 			journalFaults := make([]*bpnOwnedJournalFault, 0, len(peers))
+			peerFaultsFrom := time.Now()
 			for _, index := range peers {
 				journalFaults = append(journalFaults, test.blockJournalWrites(index))
 			}
@@ -772,7 +594,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			for _, fault := range journalFaults {
 				Expect(fault.Confirm(test.ctx)).To(Succeed())
 			}
-			test.assertPeerAgentsKeepRunningWithoutRestart(requestCreatedAt, time.Now())
+			test.assertPeerAgentsKeepRunningWithoutRestart(peerFaultsFrom, time.Now())
 			test.assertPeerHostBootIDsUnchanged()
 			test.waitForCompleteAPIHistory(test.baseline, time.Now(), false)
 			Expect(test.checkNoSBRsOrRestrictionChanges(test.baseline, peers...)).
@@ -793,7 +615,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete autonomous preparation with active target-only NHC and the first Pod on the target.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveTargetOnlyNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.requireKnownHistoryAndObserveRecovery()
 
@@ -820,30 +642,21 @@ var _ = Describe("SBR BlockPerNode", Serial,
 
 			By("Block target API access. Require one autonomous reboot and no second reboot for 300 seconds.")
 			test.applyAndConfirmNetworkFault(api)
+			originalAutonomousBoot := test.nodes[0].boot
 			autonomousBoot, autonomousReboot := test.waitForTargetHostBootIDChange(api.Evidence().ActiveAt)
 			test.nodes[0].boot = autonomousBoot
+			test.requireChargedAutonomousHistory(originalAutonomousBoot)
 			test.assertNetworkFaultsPersistAfterReboot(storage, api)
 			test.observeInterval(sbrparams.BPNNoReboot, releasedA, func() error {
 				return test.checkBootsWithoutRequests(autonomousReboot, releasedA)
 			})
 
-			By("Restore only API access. Require worker recovery with target storage still unhealthy. Check A's retained identity if present.")
+			By("Restore only API access. Require worker recovery with target storage still unhealthy.")
 			test.removeNetworkFault(api)
 			test.waitForWorkerRecovery(corev1.ConditionTrue)
 			requestBHistoryFrom := time.Now()
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.waitForCompleteAPIHistory(releasedA, time.Now(), false)
-			for _, sample := range test.nodes[0].recorder.Snapshot().Observations {
-				if sample.At.Before(releasedA) || sample.Object.Annotations[bpnOwnerAnnotation] == "" {
-					continue
-				}
-				owner, err := bpnParseRemediationOwnerAnnotation(sample.Object)
-				Expect(err).NotTo(HaveOccurred())
-				if owner.Execution.RequestUID != "" {
-					Expect(owner.Execution.RequestUID).To(Equal(requestA.GetUID()),
-						"A retained request identity must still identify request A before request B")
-				}
-			}
 
 			By("Resume NHC. Require request B with a different UID, one target reboot, OutOfService, and removal of the second Pod.")
 			test.setNHCRequestCreationPaused(false)
@@ -861,6 +674,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.waitForWorkerRecovery(corev1.ConditionTrue)
 
 			By("Block API access again while storage is still unavailable. Observe no further reboot or request for 300 seconds.")
+			test.requireChargedAutonomousHistory(originalAutonomousBoot)
 			test.applyAndConfirmNetworkFault(api)
 			test.observeInterval(sbrparams.BPNNoReboot, test.quietSince, func() error {
 				return test.checkBootsWithoutRequests(rebootB, test.quietSince)
@@ -882,12 +696,14 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Complete autonomous preparation and confirm all observers are ready.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createPausedNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.requireKnownHistoryAndObserveRecovery()
 
 			By("Block storage, then API access. Observe the first changed host boot ID.")
 			storage, api, from := test.applyStorageLossThenAPILoss()
+			originalAutonomousBoot := test.nodes[0].boot
 			test.nodes[0].boot, _ = test.waitForTargetHostBootIDChange(from)
+			test.requireChargedAutonomousHistory(originalAutonomousBoot)
 			test.assertNetworkFaultsPersistAfterReboot(storage, api)
 
 			By("Keep the outage active for NO_REBOOT. Require no further observed reboot.")
@@ -908,7 +724,26 @@ var _ = Describe("SBR BlockPerNode", Serial,
 				Fail("INCONCLUSIVE: the first possible healthy interval reached 60s")
 			}
 			firstEnd := api.Evidence().DispatchedAt
-			test.waitUntil(api.Evidence().ActiveAt.Add(sbrparams.BPNRecoveryBreak))
+			writer := test.writers[0]
+			Expect(writer).NotTo(BeNil(), "The recovery interval must identify the current target writer")
+			gapWritesBefore, err := writer.device.completedWrites(test.ctx)
+			Expect(err).NotTo(HaveOccurred(), "Read target completed writes after API fault confirmation")
+			gapStartedAt := time.Now()
+			gapDeadline := api.Evidence().ActiveAt.Add(sbrparams.BPNRecoveryBreak)
+			if remaining := time.Until(gapDeadline); remaining > 0 {
+				Consistently(test.checkWriterProgress, remaining, sbrparams.BPNPoll).Should(Succeed(),
+					"The writer must complete probe writes while target API access remains blocked")
+			}
+			Expect(test.checkWriterProgress()).To(Succeed())
+			gapWritesAfter, err := writer.device.completedWrites(test.ctx)
+			Expect(err).NotTo(HaveOccurred(), "Read target completed writes before API restoration")
+			Expect(gapWritesAfter).To(BeNumerically(">", gapWritesBefore),
+				"The target must complete a write between confirmed API loss and API restoration")
+			AddReportEntry("bpn-recovery-api-loss-writes", map[string]interface{}{
+				"from": gapStartedAt, "through": time.Now(), "podUID": writer.device.pod.UID,
+				"claimUID": writer.claim.UID, "disk": writer.device.disk, "diskseq": writer.device.diskSeq,
+				"writesBefore": gapWritesBefore, "writesAfter": gapWritesAfter,
+			})
 
 			By("Restore API access. Start the second recovery window at that command's dispatch time. Confirm both healthy results again.")
 			secondStart := time.Now()
@@ -941,7 +776,9 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			})
 
 			By("Require another changed host boot ID within REBOOT after the final combined outage.")
+			originalAutonomousBoot = test.nodes[0].boot
 			test.nodes[0].boot, _ = test.waitForTargetHostBootIDChange(api.Evidence().ActiveAt)
+			test.requireChargedAutonomousHistory(originalAutonomousBoot)
 			test.assertNetworkFaultsPersistAfterReboot(storage, api)
 
 			By("Keep the final outage active for NO_REBOOT. Require no further observed reboot.")
@@ -959,12 +796,14 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			By("Configure 180s recovery. Complete autonomous preparation and confirm observer readiness.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createPausedNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.requireKnownHistoryAndObserveRecovery()
 
 			By("Block storage, then API access. Observe the first changed host boot ID.")
 			storage, api, from := test.applyStorageLossThenAPILoss()
+			originalAutonomousBoot := test.nodes[0].boot
 			test.nodes[0].boot, _ = test.waitForTargetHostBootIDChange(from)
+			test.requireChargedAutonomousHistory(originalAutonomousBoot)
 			test.assertNetworkFaultsPersistAfterReboot(storage, api)
 
 			By("Keep the outage active for NO_REBOOT. Require no further observed reboot.")
@@ -1019,6 +858,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			})
 
 			By("Block API access while storage remains unhealthy. Require no reboot or request for NO_REBOOT.")
+			test.requireChargedAutonomousHistory(originalAutonomousBoot)
 			test.applyAndConfirmNetworkFault(api)
 			test.observeNoRebootWithoutRequests()
 
@@ -1026,16 +866,19 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.removeTrackedNetworkFaults()
 			test.waitForWorkerRecovery(corev1.ConditionFalse)
 		})
-		It("RHWA-2092-18 Combined outage with OnReboot - OutOfService waits for matching boot evidence", reportxml.ID("RHWA-2092-18"), FlakeAttempts(1), func() {
+		It("RHWA-2092-18 Target API reconnects - Peer acceptance and OutOfService deadline persist", reportxml.ID("RHWA-2092-18"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-18")
 			test.watcherGroupSize = 1
-			test.oosTaintPolicy = sbrparams.BPNPolicyOnReboot
+			test.peerOOSDelay = sbrparams.BPNReconnectOOSDelay
 
-			By("Complete autonomous preparation with OnReboot, active NHC, and a Pod on the target.")
+			By("Configure the reconnection delay and prepare active NHC, the target Pod, and its watcher.")
 			test.prepareNodesAndCreateSBRConfig()
 			Expect(bpnOutOfService(test.nodes[0].initial)).To(BeEmpty(), "The target must start without an OutOfService taint")
 			test.createActiveNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
+			probe := test.prepareWatcherProbe()
+			test.assignedProbe = probe
+			Expect(test.checkRemoteWatcherPaths(probe)).To(Succeed(), "The assigned remote watcher must read the probe and reach the API")
 			test.createNamespaceAndWaitForPinnedWorkloadPod()
 			test.requireKnownHistoryAndObserveRecovery()
 			originalBoot := test.nodes[0].boot
@@ -1044,6 +887,7 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			api := test.prepareAndTrackNetworkFault(0, sbrutils.BlockAPILoss, true)
 			storage := test.prepareAndTrackNetworkFault(0, sbrutils.BlockStorageLoss, true)
 			test.applyAndConfirmNetworkFault(api)
+			Expect(test.checkRemoteWatcherPaths(probe)).To(Succeed(), "The remote watcher must retain probe and API access during target API loss")
 			test.waitForHealthyStorage(0)
 			test.assertCurrentHostBootIDsMatch(0)
 			test.waitForCompleteAPIHistory(test.baseline, time.Now(), false)
@@ -1052,23 +896,37 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			outageAt := storage.Evidence().ActiveAt
 
 			By("Require unhealthy target storage and the NHC-owned target CR.")
-			test.waitForStorageUnhealthy(0)
-			request, requestCreatedAt := test.waitForNHCOwnedSBRCR()
+			unhealthyAt := test.waitForRecordedStorageUnhealthy(outageAt)
+			request, requestCreatedAt := test.waitForRecordedNHCOwnedSBRCR(outageAt, unhealthyAt.Add(sbrparams.BPNRequestCreate))
 
-			By("Keep the target API blocked past the saved reboot deadline. Require no OutOfService or policy success.")
-			test.waitPastRebootDeadlineWithoutOOS(request, requestCreatedAt, originalBoot)
+			By("Read the first peer acceptance while the target API remains blocked.")
+			acceptedAt := test.waitForPeerAcceptance(request, requestCreatedAt)
 
-			By("Confirm the autonomous reboot and both faults. Check that OutOfService and policy success remain absent.")
-			observedBoot, _ := test.waitForTargetHostBootIDChange(outageAt)
-			test.nodes[0].boot = observedBoot
-			Expect(observedBoot).NotTo(Equal(originalBoot))
+			By("Confirm a changed target host boot ID and both active faults.")
+			test.nodes[0].boot, _ = test.waitForTargetHostBootIDChange(outageAt)
+			Expect(test.nodes[0].boot).NotTo(Equal(originalBoot))
+			// Separate the original deadline from a timer restarted at reconnection.
+			test.waitUntil(acceptedAt.Add(sbrparams.BPNPublish + sbrparams.BPNPoll))
 			test.assertNetworkFaultsPersistAfterReboot(storage, api)
-			test.waitPastRebootDeadlineWithoutOOS(request, requestCreatedAt, originalBoot)
 
-			By("Restore only target API access. Require matching boot evidence, OutOfService, and policy success.")
-			apiRestoreAt := time.Now()
+			By(
+				"Restore target API access before the original deadline. Require OutOfService on the original schedule.",
+			)
+			// The reconnected target can execute the active request after its autonomous reboot.
+			test.allowAdditionalTargetBoots = true
+			restoreStartedAt := time.Now()
 			test.removeNetworkFault(api)
-			result := test.waitForOnRebootPolicySuccess(request, requestCreatedAt, apiRestoreAt, originalBoot, observedBoot)
+			originalDeadline := acceptedAt.Add(test.peerOOSDelay)
+			test.waitForAPICheck(
+				bpnReplayWait(originalDeadline),
+				"The target must regain API access before OOS is due",
+				func(ctx context.Context) error { return test.probeAPIFromNodeNamespaces(ctx, 0) },
+			)
+			apiConfirmedAt := time.Now()
+			Expect(
+				apiConfirmedAt,
+			).To(BeTemporally("<", originalDeadline), "INCONCLUSIVE: missed the reconnection window")
+			result := test.waitForPeerDeadlinePreserved(request, requestCreatedAt, restoreStartedAt, apiConfirmedAt)
 			test.assertNetworkFaultsPersistAfterReboot(storage)
 
 			By("Require removal of the original Pod while target storage remains unavailable.")
@@ -1085,14 +943,14 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.waitForWorkerRecovery(corev1.ConditionFalse)
 		})
 
-		It("RHWA-2092-19 Runner creates remediation CRs - SBR makes no offer and the host does not reboot", reportxml.ID("RHWA-2092-19"), FlakeAttempts(1), func() {
+		It("RHWA-2092-19 Runner creates remediation CRs - SBR does not accept them or reboot the host", reportxml.ID("RHWA-2092-19"), FlakeAttempts(1), func() {
 			test := newBPNFixture("RHWA-2092-19")
 			test.nhcUnhealthyDuration = time.Hour
 
 			By("Complete the baseline with active target-only NHC and a one-hour unhealthy duration.")
 			test.prepareNodesAndCreateSBRConfig()
 			test.createActiveTargetOnlyNHCAndSBRTemplate()
-			test.waitForAgentReporterAndStorageReadiness()
+			test.waitForAgentAndStorageReadiness()
 			test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
 
 			By("Reject target storage traffic with API access available. Require unhealthy storage and no NHC request.")
@@ -1104,7 +962,9 @@ var _ = Describe("SBR BlockPerNode", Serial,
 			test.waitForCompleteAPIHistory(test.baseline, time.Now(), false)
 			Expect(test.checkNoSBRsOrRestrictionChanges(test.baseline)).To(Succeed())
 
-			By("Attempt a runner-created CR without an owner. Observe no offer, reboot, cordon, or OutOfService for 300 seconds.")
+			By(
+				"Attempt a runner-created CR without an owner. Observe no acceptance, reboot, cordon, or OutOfService for 300 seconds.",
+			)
 			unowned, unownedFrom := test.createUnauthorizedTargetSBRCR(false)
 			test.observeUnauthorizedRequestWithoutRemediation(unowned, unownedFrom)
 			if unowned != nil {
@@ -1145,9 +1005,262 @@ func (test *bpnFixture) observeBPNRequestWithoutRepeat(request *unstructured.Uns
 		}
 
 		return test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
-			_, err := test.getAndCheckSBRCR(ctx, request)
-
-			return err
+			return test.checkLiveRequestIdentity(ctx, request)
 		})
+	})
+}
+
+func (test *bpnFixture) runBPN02() {
+	GinkgoHelper()
+	By("Complete the baseline and confirm that all observers are ready.")
+	test.prepareNodesAndCreateSBRConfig()
+	test.createActiveNHCAndSBRTemplate()
+	test.waitForAgentAndStorageReadiness()
+	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+	By("Block API access on one worker. Confirm transport failure while storage remains healthy.")
+	targetFault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockAPILoss, false)
+	test.applyAndConfirmNetworkFault(targetFault)
+
+	By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for 300 seconds.")
+	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+	By("Restore the first worker's API access before the all-worker fault.")
+	test.removeNetworkFault(targetFault)
+	test.waitForWorkerRecovery(corev1.ConditionFalse)
+
+	By("Block API access on all selected workers. Confirm each transport failure.")
+	test.applyAndConfirmNetworkFault(targetFault)
+	for _, index := range test.peerIndices() {
+		fault := test.prepareAndTrackNetworkFault(index, sbrutils.BlockAPILoss, false)
+		test.applyAndConfirmNetworkFault(fault)
+	}
+
+	By("Observe unchanged boot IDs, healthy storage, and no CR or restriction for another 300 seconds.")
+	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+	By("Restore API access on all workers. Require full worker recovery.")
+	test.removeTrackedNetworkFaults()
+	test.waitForWorkerRecovery(corev1.ConditionFalse)
+
+	By("Observe POST_RESTORE before common cleanup.")
+	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+}
+
+func (test *bpnFixture) runBPN05() {
+	GinkgoHelper()
+	By("Complete the baseline and confirm all observers are ready.")
+	test.prepareNodesAndCreateSBRConfig()
+	test.createActiveNHCAndSBRTemplate()
+	test.waitForAgentAndStorageReadiness()
+	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+	By("Prepare the singleton-isolation rules with explicit storage and SSH exceptions.")
+	fault := test.prepareAndTrackNetworkFault(0, sbrutils.BlockSingletonIsolation, false)
+
+	By("Activate the rules. Confirm blocked API and peer transport from worker A.")
+	test.applyAndConfirmNetworkFault(fault)
+
+	By("Observe actual host boot IDs and target CR events for NO_REBOOT.")
+	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+	By("Remove the isolation rules. Require restored connections and False storage health.")
+	test.removeTrackedNetworkFaults()
+	test.waitForHealthyStorage()
+
+	By("Observe POST_RESTORE before common cleanup.")
+	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+}
+
+func (test *bpnFixture) runBPN08() {
+	GinkgoHelper()
+	if !test.probeOnly {
+		test.watcherGroupSize = 1
+	}
+	By("Complete the baseline and confirm observers are ready.")
+	test.prepareNodesAndCreateSBRConfig()
+	test.createPausedNHCAndSBRTemplate()
+	test.waitForAgentAndStorageReadiness()
+	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+	By("Record the target agent Pod UID and all host boot IDs.")
+	var original *corev1.Pod
+	Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
+		var err error
+		original, err = test.findTargetAgentPod(ctx)
+
+		return err
+	})).To(Succeed())
+	if !test.probeOnly {
+		test.assignedProbe = test.prepareWatcherProbe()
+		Expect(test.assignedProbe.writer.pod.UID).To(Equal(original.UID),
+			"The saved assignment must identify the agent Pod selected for normal deletion")
+	}
+	test.assertCurrentHostBootIDsMatch()
+
+	By("Delete only the target agent Pod through normal Kubernetes deletion.")
+	test.deleteAgentPodByUID(original)
+
+	By("Require a different agent Pod UID on the same target Node within AGENT_READY.")
+	test.waitForReadyReplacementAndHealthyStorage(original)
+
+	By("Require the replacement agent to become Ready and the target storage condition to be False.")
+	test.waitForHealthyStorage()
+
+	By("Continue unchanged-host-boot observation for NO_REBOOT after the replacement becomes Ready.")
+	test.observeHealthyWithoutRequests(sbrparams.BPNNoReboot)
+
+	By("Complete common cleanup.")
+}
+
+func (test *bpnFixture) runBPN09() {
+	GinkgoHelper()
+	By("Complete the baseline and confirm observers are ready.")
+	test.prepareNodesAndCreateSBRConfig()
+	test.createActiveNHCAndSBRTemplate()
+	test.waitForAgentAndStorageReadiness()
+	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+	By("Record the target agent container before stopping kubelet.")
+	var originalAgent *corev1.Pod
+	Expect(test.callAPIWithNodeIdentityChecks(func(ctx context.Context) error {
+		var err error
+		originalAgent, err = test.findTargetAgentPod(ctx)
+
+		return err
+	})).To(Succeed())
+	originalContainerID := bpnProbeContainerID(originalAgent, sbrparams.AgentContainerName)
+	Expect(originalContainerID).NotTo(BeEmpty(), "The original agent must have a running CRI-O container")
+
+	By("Stop target kubelet through SSH.")
+	settings := &bpnHostSettings{host: test.nodes[0].host, kubeletStopped: true}
+	test.hostSettings = settings
+	test.disrupted = true
+	_, err := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl stop kubelet")
+	AddReportEntry("kubelet-stop-command", fmt.Sprint(err))
+
+	By("Confirm systemctl is-active kubelet reports inactive.")
+	state := test.runHost("systemctl is-active kubelet || test \"$(systemctl is-active kubelet)\" = inactive")
+	Expect(state).To(ContainSubstring("inactive"))
+
+	By("Hold kubelet inactive for NO_REBOOT. Continue host boot-ID and API observations.")
+	test.observeKubeletStopped(originalContainerID)
+
+	By("Start kubelet through SSH. Confirm that it is active.")
+	Eventually(func() error {
+		_, startErr := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall, "sudo systemctl start kubelet && systemctl is-active --quiet kubelet")
+
+		return startErr
+	}, sbrparams.BPNRelease, sbrparams.BPNPoll).Should(Succeed())
+	settings.kubeletStopped = false
+
+	By("Require the Node to return Ready. Observe POST_RESTORE.")
+	test.waitForReadyNodesWithExpectedBootIDs()
+	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+
+	By("Complete common cleanup.")
+}
+
+func (test *bpnFixture) runBPN11() {
+	GinkgoHelper()
+	By("Complete the baseline and confirm observers are ready.")
+	test.prepareNodesAndCreateSBRConfig()
+	test.createActiveNHCAndSBRTemplate()
+	test.waitForAgentAndStorageReadiness()
+	test.observeAndRecordHealthyBaseline(sbrparams.BPNBaseline)
+
+	By("Prepare rules for both directions of the worker-group partition.")
+	faults := []*sbrutils.BlockNetworkFault{test.prepareAndTrackNetworkFault(0, sbrutils.BlockGroupPartition, false)}
+	// The peers keep their connections to each other.
+	for _, index := range test.peerIndices() {
+		network := test.networks[index]
+		network.Peers = nil
+		for _, address := range test.nodes[0].initial.Status.Addresses {
+			if address.Type == corev1.NodeInternalIP || address.Type == corev1.NodeExternalIP {
+				network.Peers = append(network.Peers, address.Address)
+			}
+		}
+		test.networks[index] = network
+		faults = append(faults, test.prepareAndTrackNetworkFault(index, sbrutils.BlockGroupPartition, false))
+	}
+
+	By("Activate all rules. Confirm blocked cross-group transport and retained API transport.")
+	for _, fault := range faults {
+		test.applyAndConfirmNetworkFault(fault)
+	}
+
+	By("Observe all selected Nodes for NO_REBOOT after the last rule becomes active.")
+	test.observePartitionWithHealthyAPI()
+
+	By("Remove all partition rules. Confirm cross-group transport returns.")
+	test.removeTrackedNetworkFaults()
+	test.waitForHealthyStorage()
+
+	By("Observe POST_RESTORE before common cleanup.")
+	test.observeHealthyWithoutRequests(sbrparams.BPNPostRestore)
+}
+
+func (test *bpnFixture) observeKubeletStopped(originalContainerID string) {
+	GinkgoHelper()
+	test.beginWriterObservation()
+	from := time.Now()
+	negativeFrom := test.negativeObservationStart(from)
+	test.observeInterval(sbrparams.BPNNoReboot, negativeFrom, func() error {
+		if err := test.checkWriterProgress(); err != nil {
+			return err
+		}
+		if err := test.checkBootsWithoutRequests(from, negativeFrom); err != nil {
+			return err
+		}
+		if err := test.checkRecordedNodeStorageHealth(corev1.ConditionFalse, from, time.Now()); err != nil {
+			return err
+		}
+		_, err := test.nodes[0].host.Run(test.ctx, sbrparams.BPNHostCall,
+			"test \"$(systemctl is-active kubelet.service || true)\" = inactive && systemctl is-active --quiet crio.service")
+		if err != nil {
+			return fmt.Errorf("kubelet.service must remain inactive and crio.service must remain active: %w", err)
+		}
+		boot, running, err := bpnReadRebootedHostContainers(test.ctx, test.nodes[0])
+		if err != nil {
+			return err
+		}
+		if boot != test.nodes[0].boot || !running[originalContainerID] {
+			return fmt.Errorf("the target boot and original agent container %s must remain running", originalContainerID)
+		}
+
+		return nil
+	})
+}
+
+func (test *bpnFixture) observePartitionWithHealthyAPI() {
+	GinkgoHelper()
+	test.beginWriterObservation()
+	from := time.Now()
+	negativeFrom := test.negativeObservationStart(from)
+	test.observeInterval(sbrparams.BPNNoReboot, negativeFrom, func() error {
+		if err := test.checkWriterProgress(); err != nil {
+			return err
+		}
+		if err := test.checkBootsWithoutRequests(from, negativeFrom); err != nil {
+			return err
+		}
+		if err := test.checkRecordedNodeStorageHealth(corev1.ConditionFalse, from, time.Now()); err != nil {
+			return err
+		}
+		var pending sync.WaitGroup
+		failures := make([]error, len(test.nodes))
+		for index := range test.nodes {
+			pending.Go(func() {
+				failures[index] = test.probeAPIFromNodeNamespaces(test.ctx, index)
+			})
+		}
+		pending.Wait()
+		for index, err := range failures {
+			if err != nil {
+				return fmt.Errorf("node %s must retain API access during the partition: %w", test.nodes[index].initial.Name, err)
+			}
+		}
+
+		return nil
 	})
 }
