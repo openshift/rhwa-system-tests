@@ -2,6 +2,7 @@ package helpers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 
@@ -9,6 +10,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// ErrNoEligibleControlPlaneNode is returned by SelectControlPlaneNode when no
+// Ready, schedulable control-plane node remains after the exclusions. Callers
+// use errors.Is on it to distinguish "environment cannot run this test" (skip)
+// from every other failure mode (red).
+var ErrNoEligibleControlPlaneNode = errors.New("no eligible Ready control-plane node")
 
 // IsNodeReady returns true if the node has a Ready condition with status True.
 func IsNodeReady(node *corev1.Node) bool {
@@ -171,7 +178,7 @@ func SelectControlPlaneNode(
 
 	node := pickRandomReadyNode(controlPlaneNodes, excludeNodes...)
 	if node == nil {
-		return nil, fmt.Errorf("no eligible Ready control-plane node found (excluded: %v)", excludeNodes)
+		return nil, fmt.Errorf("%w found (excluded: %v)", ErrNoEligibleControlPlaneNode, excludeNodes)
 	}
 
 	return node, nil
