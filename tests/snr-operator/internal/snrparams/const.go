@@ -279,6 +279,10 @@ const (
 	// static egress rule for the control-plane agent's own-node kubelet check.
 	NetworkPolicyKubeletPort = int32(10250)
 
+	// EndpointHealthCheckURLEnvVarName is the agent environment variable rendered
+	// from spec.endpointHealthCheckUrl of the SNRC.
+	EndpointHealthCheckURLEnvVarName = "END_POINT_HEALTH_CHECK_URL"
+
 	// EndpointTestIPv4A is an RFC 5737 TEST-NET-3 literal used as a stand-in
 	// EndpointHealthCheckUrl. IP literals resolve immediately via net.LookupIP
 	// without an actual DNS lookup, keeping the test deterministic and
