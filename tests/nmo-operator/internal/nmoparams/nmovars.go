@@ -37,5 +37,7 @@ var (
 		{Cr: &coordinationv1.LeaseList{}, Namespace: &operatorNs},
 		{Cr: &coordinationv1.LeaseList{}, Namespace: &leaseDumpNs},
 		{Cr: medik8sparams.NewUnstructuredList("nodemaintenance.medik8s.io", "v1beta1", "NodeMaintenanceList")},
+		{Cr: medik8sparams.NewUnstructuredList("remediation.medik8s.io", "v1alpha1", "NodeHealthCheckList")},
+		{Cr: medik8sparams.NewUnstructuredList("test.medik8s.io", "v1alpha1", "TestRemediationList")},
 	}
 )

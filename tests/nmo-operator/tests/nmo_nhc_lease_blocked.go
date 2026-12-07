@@ -3,8 +3,6 @@ package tests
 import (
 	"context"
 	"fmt"
-	"math/rand"
-	"sort"
 	"strings"
 	"time"
 
@@ -13,13 +11,11 @@ import (
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -64,6 +60,8 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 		var (
 			targetNodeName string
 			nmCRName       string
+			leaseFixtures  []leaseFixtureObject
+			kubeletStopped bool
 		)
 
 		BeforeAll(func() {
@@ -98,14 +96,26 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 			Expect(nhcDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
 				"NHC deployment is not Ready")
 
+			By("Checking enough eligible worker nodes are available")
+			requireLeaseEligibleWorkers(ctx)
+
+			By("Snapshotting pre-existing NodeHealthCheck CRs")
+			preservedNHCs := listAllNHCs(ctx)
+
+			// Registered before the deletion: a failure part-way through the
+			// deletion must still restore what was removed.
+			DeferCleanup(func() {
+				restorePreservedNHCs(preservedNHCs)
+			})
+
 			By("Deleting every NodeHealthCheck CR so no other NHC competes for the node lease")
-			deleteAllNHCs(ctx)
+			deleteAllNHCs(ctx, preservedNHCs)
 
 			By("Creating the TestRemediation fixture the NHC CR will point at")
 			// Registered before the setup call: a failure part-way through the fixture
 			// must still tear down whatever was created.
-			DeferCleanup(func() { cleanupLeaseTestRemediation(ctx) })
-			setupLeaseTestRemediation(ctx)
+			DeferCleanup(func() { cleanupLeaseTestRemediation(ctx, leaseFixtures) })
+			setupLeaseTestRemediation(ctx, &leaseFixtures)
 
 			By("Removing leftover TestRemediation CRs from a previous interrupted run")
 			preCleanLeaseTestRemediationCRs(ctx)
@@ -128,9 +138,13 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 				// Registered before anything disruptive: a failure in any later step
 				// must still delete the CRs and recover the node.
 				DeferCleanup(func() {
-					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName)
+					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, kubeletStopped, false)
 				})
 
+				// The kubelet stop is the first disruptive action of the scenario below;
+				// the flag must be set before it so a failure between the stop attempt
+				// and the node leaving Ready still triggers the recovery restart.
+				kubeletStopped = true
 				verifyNHCRemediatesAndHoldsLease(ctx, targetNodeName, timeline)
 				verifyMaintenanceBlockedByNHCLease(ctx, targetNodeName, nmCRName, timeline)
 				verifyMaintenanceSucceedsAfterLeaseRelease(ctx, targetNodeName, nmCRName, timeline)
@@ -144,7 +158,7 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 // follows starts from a state where NHC demonstrably holds the lease.
 func verifyNHCRemediatesAndHoldsLease(ctx context.Context, nodeName string, timeline map[string]string) {
 	GinkgoHelper()
-	createLeaseNHC(ctx)
+	createLeaseNHC(ctx, nmoparams.NHCLeaseWorkerSelectorKey)
 
 	By(fmt.Sprintf("Stopping kubelet on node %s via SSH", nodeName))
 	Expect(helpers.StopKubeletSSH(ctx, APIClient, nodeName, nmoparams.SSHTimeout)).To(Succeed(),
@@ -390,90 +404,28 @@ func isNHCCRDInstalled(ctx context.Context) bool {
 	return false
 }
 
-// deleteAllNHCs deletes every NodeHealthCheck CR in the cluster and waits until each
-// is gone, mirroring the Python setup_env_for_nhc_tests: any live NHC selecting
-// workers would compete for the node lease once NMO or NHC takes it.
-func deleteAllNHCs(ctx context.Context) {
+// createLeaseNHC creates the test's NodeHealthCheck CR selecting on the given node
+// role label key and waits until it is Enabled, proving NHC observes the selected
+// nodes as healthy before the disruption starts.
+func createLeaseNHC(ctx context.Context, selectorKey string) {
 	GinkgoHelper()
-	nhcList := &unstructured.UnstructuredList{}
-	nhcList.SetGroupVersionKind(nhcListGVK)
-	Expect(APIClient.List(ctx, nhcList)).To(Succeed(), "Failed to list NodeHealthCheck CRs")
-	if len(nhcList.Items) == 0 {
-		GinkgoWriter.Printf("No NodeHealthCheck CRs present\n")
-
-		return
-	}
-
-	for i := range nhcList.Items {
-		name := nhcList.Items[i].GetName()
-		By(fmt.Sprintf("Deleting NodeHealthCheck CR %s", name))
-		deleteObjectBestEffort(ctx, &nhcList.Items[i], "NodeHealthCheck "+name)
-	}
-}
-
-// selectLeaseTargetWorker returns the name of a random Ready, schedulable,
-// non-control-plane worker node, excluding the node hosting the NMO controller pod
-// and the nodes hosting the SSH bastion. The maintenance drain evicts everything from
-// the target -- including the NMO controller, which would then reschedule under a new
-// name, and on AWS the ssh-bastion pod that recovery SSH depends on. The Python
-// reference picked any worker-label node without these filters.
-func selectLeaseTargetWorker(ctx context.Context) string {
-	GinkgoHelper()
-	_, nmoPodNodeName := nmoControllerPod()
-	bastionNodes, err := helpers.SSHBastionNodes(ctx, APIClient)
-	Expect(err).ToNot(HaveOccurred(), "Failed to list SSH bastion nodes")
-	excluded := append([]string{nmoPodNodeName}, bastionNodes...)
-	eligible, err := listSchedulableWorkers(ctx)
-	Expect(err).ToNot(HaveOccurred(), "Failed to list schedulable worker nodes")
-	candidates := make([]corev1.Node, 0, len(eligible))
-	for _, node := range eligible {
-		if !containsName(excluded, node.Name) {
-			candidates = append(candidates, node)
-		}
-	}
-
-	if len(candidates) < nmoparams.NHCLeaseMinWorkers {
-		Skip(fmt.Sprintf(
-			"The NHC lease interop test requires at least %d schedulable non-control-plane "+
-				"worker nodes excluding %v (the NMO controller and SSH bastion nodes), found %d",
-			nmoparams.NHCLeaseMinWorkers, excluded, len(candidates)))
-	}
-
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Name < candidates[j].Name })
-
-	return candidates[rand.Intn(len(candidates))].Name
-}
-
-// containsName reports whether names contains name.
-func containsName(names []string, name string) bool {
-	for _, candidate := range names {
-		if candidate == name {
-			return true
-		}
-	}
-
-	return false
-}
-
-// createLeaseNHC creates the test's NodeHealthCheck CR and waits until it is Enabled,
-// proving NHC observes the workers as healthy before the disruption starts.
-func createLeaseNHC(ctx context.Context) {
-	GinkgoHelper()
-	By(fmt.Sprintf("Creating NodeHealthCheck CR %s pointing at the TestRemediation template",
-		nmoparams.NHCLeaseCRName))
-	Expect(APIClient.Create(ctx, buildLeaseNHC(nmoparams.NHCLeaseCRName))).To(Succeed(),
+	By(fmt.Sprintf("Creating NodeHealthCheck CR %s selecting on %s and pointing at the TestRemediation template",
+		nmoparams.NHCLeaseCRName, selectorKey))
+	Expect(APIClient.Create(ctx, buildLeaseNHC(nmoparams.NHCLeaseCRName, selectorKey))).To(Succeed(),
 		"Failed to create NodeHealthCheck CR %s", nmoparams.NHCLeaseCRName)
 
 	By("Waiting for NHC to become Enabled before the disruption")
 	waitForNHCPhaseValue(ctx, nmoparams.NHCLeaseCRName, nmoparams.NHCPhaseEnabled, nmoparams.NHCEnabledTimeout)
 }
 
-// buildLeaseNHC builds the NodeHealthCheck CR for the lease interop test: worker
-// selector, minHealthy 30%, 30s unhealthy conditions and the TestRemediation dummy
-// template. It mirrors the Python reference's nhc-node-lease-test CR (node-health-
-// checks.yaml with the remediationTemplate overridden to the test fixture) and the
-// NHC suite's buildNHCWithTestRemediation.
-func buildLeaseNHC(name string) *unstructured.Unstructured {
+// buildLeaseNHC builds the NodeHealthCheck CR for the lease interop test: a selector
+// on the given node role label key, minHealthy 30%, 30s unhealthy conditions and the
+// TestRemediation dummy template. It mirrors the Python reference's
+// nhc-node-lease-test CR (node-health-checks.yaml with the remediationTemplate
+// overridden to the test fixture) and the NHC suite's buildNHCWithTestRemediation;
+// the control-plane variant passes the master role key, matching the Python
+// reference's selector override for test_nmo_node_lease_on_cp.
+func buildLeaseNHC(name, selectorKey string) *unstructured.Unstructured {
 	nhc := &unstructured.Unstructured{}
 	nhc.SetGroupVersionKind(nhcGVK)
 	nhc.SetName(name)
@@ -487,7 +439,7 @@ func buildLeaseNHC(name string) *unstructured.Unstructured {
 		"selector": map[string]interface{}{
 			"matchExpressions": []interface{}{
 				map[string]interface{}{
-					"key": "node-role.kubernetes.io/worker", "operator": "Exists",
+					"key": selectorKey, "operator": "Exists",
 				},
 			},
 		},
@@ -528,176 +480,6 @@ func getNHCPhaseValue(ctx context.Context, name string) (string, error) {
 	}
 
 	return phase, nil
-}
-
-// waitForNHCPhaseValue blocks until the named NodeHealthCheck reaches the expected
-// phase. A CR that exists without status.phase yet -- the controller has not
-// reconciled since creation -- keeps being retried instead of failing the wait on its
-// first poll, matching the NHC suite's waitForNHCPhase.
-func waitForNHCPhaseValue(ctx context.Context, name, expectedPhase string, timeout time.Duration) {
-	GinkgoHelper()
-	Eventually(func() (string, error) {
-		phase, err := getNHCPhaseValue(ctx, name)
-		if err != nil && strings.Contains(err.Error(), "has no status.phase") {
-			return "", nil
-		}
-
-		return phase, err
-	}, timeout, nmoparams.DefaultPollInterval).Should(Equal(expectedPhase),
-		"NodeHealthCheck %s did not reach phase %s", name, expectedPhase)
-}
-
-// waitForNHCLeaseHolder waits until the node's lease is held by the NHC CR. The
-// holder identity is matched by substring, as in the Python reference; the observed
-// value is logged on every poll so the first live run can confirm the exact format
-// before this is tightened to an equality check. A lease that does not exist yet is
-// retried: NHC creates it as remediation starts, which can lag the Remediating phase.
-func waitForNHCLeaseHolder(ctx context.Context, nodeName, nhcName string) {
-	GinkgoHelper()
-	expected := nmoparams.NHCLeaseHolderPrefix + nhcName
-	Eventually(func() (string, error) {
-		lease := &coordinationv1.Lease{}
-		if err := APIClient.Get(ctx, client.ObjectKey{
-			Namespace: nmoparams.LeaseNamespace,
-			Name:      nodeLeaseName(nodeName),
-		}, lease); err != nil {
-			if k8serrors.IsNotFound(err) {
-				return "", nil
-			}
-
-			return "", fmt.Errorf("getting lease %s/%s: %w",
-				nmoparams.LeaseNamespace, nodeLeaseName(nodeName), err)
-		}
-
-		if lease.Spec.HolderIdentity == nil {
-			return "", nil
-		}
-
-		GinkgoWriter.Printf("Lease %s holder identity: %q\n", nodeLeaseName(nodeName), *lease.Spec.HolderIdentity)
-
-		return *lease.Spec.HolderIdentity, nil
-	}, nmoparams.LeaseTimeout, nmoparams.DefaultPollInterval).Should(ContainSubstring(expected),
-		"Node %s lease should be held by NHC %s while remediation is in progress", nodeName, nhcName)
-}
-
-// recoverLeaseTestNode restores the cluster after the lease interop scenario. The
-// NHC CR is deleted first -- it is the component that could act on the released
-// lease -- then the NodeMaintenance CR (NMO's stopMaintenance uncordons and untaints
-// through the API and needs no running kubelet), then kubelet is restarted over SSH
-// only when the node is actually NotReady (a start on a running kubelet is a no-op,
-// but flaky SSH against a healthy node would burn the full retry budget). Every step
-// is best-effort: a failure logs a warning and the remaining steps still run, so one
-// failing step can never leave a worker NotReady for the rest of the suite.
-func recoverLeaseTestNode(nodeName, nmName, nhcName string) {
-	cleanupCtx := context.Background()
-
-	By(fmt.Sprintf("Cleanup: deleting NodeHealthCheck CR %s if it still exists", nhcName))
-	nhc := &unstructured.Unstructured{}
-	nhc.SetGroupVersionKind(nhcGVK)
-	nhc.SetName(nhcName)
-	deleteObjectBestEffort(cleanupCtx, nhc, "NodeHealthCheck "+nhcName)
-
-	By(fmt.Sprintf("Cleanup: deleting NodeMaintenance CR %s if it still exists", nmName))
-	deleteNMBestEffort(cleanupCtx, nmName)
-
-	By(fmt.Sprintf("Cleanup: starting kubelet on node %s if it is NotReady", nodeName))
-	node := &corev1.Node{}
-	getErr := APIClient.Get(cleanupCtx, client.ObjectKey{Name: nodeName}, node)
-	if getErr != nil || !helpers.IsNodeReady(node) {
-		// On a read failure the node state is unknown, so attempt the restart anyway:
-		// starting an already-running kubelet is a no-op, a missed restart is not.
-		if sshErr := helpers.StartKubeletSSHWithRetry(
-			cleanupCtx, APIClient, nodeName, nmoparams.RebootTimeout, GinkgoWriter.Printf,
-		); sshErr != nil {
-			GinkgoWriter.Printf("WARNING: failed to restart kubelet on %s: %v\n", nodeName, sshErr)
-			AddReportEntry("lease-interop-kubelet-restart-failed",
-				fmt.Sprintf("node %s: %v", nodeName, sshErr))
-		}
-	}
-
-	By(fmt.Sprintf("Cleanup: waiting for node %s to become Ready, uncordoned and untainted", nodeName))
-	waitForNodeRecoveryBestEffort(cleanupCtx, nodeName)
-}
-
-// setupLeaseTestRemediation creates the TestRemediation dummy-remediator fixture the
-// NHC CR points at: the two cluster-scoped CRDs, the TestRemediationTemplate CR, and
-// the RBAC that lets the NHC controller manage TestRemediation CRs. It mirrors
-// setupTestRemediationResources from the NHC suite (nhc_helpers.go), which is
-// package-private there; the constant values mirror nhcparams.
-func setupLeaseTestRemediation(ctx context.Context) {
-	GinkgoHelper()
-	By("Creating TestRemediationTemplate CRD")
-	trtCRD := buildLeaseTestCRD(nmoparams.TestRemediationTemplateCRDName,
-		"TestRemediationTemplate", "testremediationtemplates", "testremediationtemplate", "trt")
-	if err := APIClient.Create(ctx, trtCRD); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create TestRemediationTemplate CRD: %v", err))
-	}
-
-	By("Creating TestRemediation CRD")
-	trCRD := buildLeaseTestCRD(nmoparams.TestRemediationCRDName,
-		"TestRemediation", "testremediations", "testremediation", "tr")
-	if err := APIClient.Create(ctx, trCRD); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create TestRemediation CRD: %v", err))
-	}
-
-	By("Waiting for both CRDs to become Established")
-	waitForLeaseCRDEstablished(ctx, nmoparams.TestRemediationTemplateCRDName)
-	waitForLeaseCRDEstablished(ctx, nmoparams.TestRemediationCRDName)
-
-	By("Creating TestRemediationTemplate CR")
-	trtCR := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": nmoparams.TestRemediationGroup + "/" + nmoparams.TestRemediationVersion,
-			"kind":       "TestRemediationTemplate",
-			"metadata": map[string]interface{}{
-				"name": nmoparams.TestRemediationTemplateName,
-			},
-			"spec": map[string]interface{}{
-				"template": map[string]interface{}{
-					"spec": map[string]interface{}{
-						"strategy": map[string]interface{}{
-							"retryLimit": nmoparams.TestRemediationRetryLimit,
-							"timeout":    nmoparams.TestRemediationStrategyTimeout,
-							"type":       nmoparams.TestRemediationStrategyType,
-						},
-					},
-				},
-			},
-		},
-	}
-	if err := APIClient.Create(ctx, trtCR); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create TestRemediationTemplate CR: %v", err))
-	}
-
-	By("Creating RBAC for the NHC controller to manage TestRemediation CRs")
-	clusterRole := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{Name: nmoparams.TestRemediationClusterRoleName},
-		Rules: []rbacv1.PolicyRule{{
-			APIGroups: []string{nmoparams.TestRemediationGroup},
-			Resources: []string{"testremediations", "testremediations/status", "testremediationtemplates"},
-			Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
-		}},
-	}
-	if err := APIClient.Create(ctx, clusterRole); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create ClusterRole: %v", err))
-	}
-
-	clusterRoleBinding := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: nmoparams.TestRemediationClusterRoleBindingName},
-		Subjects: []rbacv1.Subject{{
-			Kind:      "ServiceAccount",
-			Name:      nmoparams.NHCControllerServiceAccount,
-			Namespace: medik8sparams.OperatorNs,
-		}},
-		RoleRef: rbacv1.RoleRef{
-			APIGroup: "rbac.authorization.k8s.io",
-			Kind:     "ClusterRole",
-			Name:     nmoparams.TestRemediationClusterRoleName,
-		},
-	}
-	if err := APIClient.Create(ctx, clusterRoleBinding); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create ClusterRoleBinding: %v", err))
-	}
 }
 
 // buildLeaseTestCRD creates a cluster-scoped CRD with spec/status preserve-unknown
@@ -755,86 +537,4 @@ func waitForLeaseCRDEstablished(ctx context.Context, crdName string) {
 		return false, nil
 	}, nmoparams.TestRemediationCRDEstablishedTimeout, nmoparams.DefaultPollInterval).Should(BeTrue(),
 		"CRD %s did not become Established", crdName)
-}
-
-// preCleanLeaseTestRemediationCRs deletes TestRemediation CRs left behind by a
-// previous interrupted run. A stale CR for the target node could interfere with the
-// fresh remediation this spec starts.
-func preCleanLeaseTestRemediationCRs(ctx context.Context) {
-	GinkgoHelper()
-	trList := &unstructured.UnstructuredList{}
-	trList.SetGroupVersionKind(leaseTRListGVK)
-	Expect(APIClient.List(ctx, trList)).To(Succeed(), "Failed to list TestRemediation CRs")
-	for i := range trList.Items {
-		name := trList.Items[i].GetName()
-		By(fmt.Sprintf("Deleting leftover TestRemediation CR %s", name))
-		deleteObjectBestEffort(ctx, &trList.Items[i], "TestRemediation "+name)
-	}
-}
-
-// cleanupLeaseTestRemediation removes the TestRemediation fixture: the template CR,
-// the RBAC and both CRDs, whose deletion garbage-collects any TestRemediation CRs
-// left behind. CRs and RBAC go first, while the CRDs still exist. Every step is
-// cleanup-safe and mirrors cleanupTestRemediationResources from the NHC suite.
-func cleanupLeaseTestRemediation(ctx context.Context) {
-	trtCR := newLeaseUnstructured("TestRemediationTemplate", nmoparams.TestRemediationTemplateName)
-	crb := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: nmoparams.TestRemediationClusterRoleBindingName},
-	}
-	clusterRole := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{Name: nmoparams.TestRemediationClusterRoleName},
-	}
-	trCRD := &apiextensionsv1.CustomResourceDefinition{
-		ObjectMeta: metav1.ObjectMeta{Name: nmoparams.TestRemediationCRDName},
-	}
-	trtCRD := &apiextensionsv1.CustomResourceDefinition{
-		ObjectMeta: metav1.ObjectMeta{Name: nmoparams.TestRemediationTemplateCRDName},
-	}
-	deleteLeaseFixtureObject(ctx, trtCR, "TestRemediationTemplate CR")
-	deleteLeaseFixtureObject(ctx, crb, "ClusterRoleBinding "+nmoparams.TestRemediationClusterRoleBindingName)
-	deleteLeaseFixtureObject(ctx, clusterRole, "ClusterRole "+nmoparams.TestRemediationClusterRoleName)
-	deleteLeaseFixtureObject(ctx, trCRD, "TestRemediation CRD")
-	deleteLeaseFixtureObject(ctx, trtCRD, "TestRemediationTemplate CRD")
-}
-
-// newLeaseUnstructured builds a minimal cluster-scoped unstructured TestRemediation
-// object carrying only the GVK and name, enough for deletion.
-func newLeaseUnstructured(kind, name string) *unstructured.Unstructured {
-	obj := &unstructured.Unstructured{}
-	obj.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   nmoparams.TestRemediationGroup,
-		Version: nmoparams.TestRemediationVersion,
-		Kind:    kind,
-	})
-	obj.SetName(name)
-
-	return obj
-}
-
-// deleteLeaseFixtureObject deletes the object and waits until it is gone, retrying
-// through transient errors. Cleanup-safe: PollUntilContextTimeout with warning
-// logging, never Fail. The budget covers CRD deletion, which waits on
-// finalizer-driven CR garbage collection.
-func deleteLeaseFixtureObject(ctx context.Context, obj client.Object, description string) {
-	waitErr := wait.PollUntilContextTimeout(
-		ctx, nmoparams.DefaultPollInterval, nmoparams.TestRemediationFixtureDeletionTimeout, true,
-		func(ctx context.Context) (bool, error) {
-			if err := APIClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
-				if k8serrors.IsNotFound(err) {
-					return true, nil
-				}
-
-				return false, nil
-			}
-
-			if delErr := APIClient.Delete(ctx, obj); delErr != nil && !k8serrors.IsNotFound(delErr) {
-				return false, nil
-			}
-
-			return false, nil
-		})
-	if waitErr != nil {
-		GinkgoWriter.Printf("WARNING: %s not fully deleted within %s: %v\n",
-			description, nmoparams.TestRemediationFixtureDeletionTimeout, waitErr)
-	}
 }
