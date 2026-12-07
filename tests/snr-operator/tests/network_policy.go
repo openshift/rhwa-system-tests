@@ -15,8 +15,10 @@ import (
 	"github.com/medik8s/system-tests/tests/internal/medik8sparams"
 	"github.com/medik8s/system-tests/tests/snr-operator/internal/snrparams"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -343,7 +345,7 @@ func raceEndpointHealthCheckURL() string {
 
 // restoreEndpointHealthCheckURL merge-patches the default SNRC's
 // spec.endpointHealthCheckUrl back to its pre-test value, or clears it via a
-// null merge-patch if it was unset.
+// null merge-patch if it was unset, and waits for the agent rollout to finish.
 func restoreEndpointHealthCheckURL(originalURL string, found bool) {
 	var patch []byte
 
@@ -355,10 +357,45 @@ func restoreEndpointHealthCheckURL(originalURL string, found bool) {
 		patch = []byte(`{"spec":{"endpointHealthCheckUrl":null}}`)
 	}
 
+	restored := false
 	Eventually(func() error {
-		return APIClient.Patch(context.TODO(),
+		patchErr := APIClient.Patch(context.TODO(),
 			snrcForPatch(),
 			client.RawPatch(types.MergePatchType, patch))
+		if k8serrors.IsNotFound(patchErr) {
+			GinkgoWriter.Printf("SNRC %q no longer exists; nothing to restore\n", snrparams.SNRConfigName)
+
+			return nil
+		}
+		restored = patchErr == nil
+
+		return patchErr
 	}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 		"Failed to restore original EndpointHealthCheckUrl on SNRC %q", snrparams.SNRConfigName)
+	if !restored {
+		return
+	}
+
+	By("Waiting for the restored EndpointHealthCheckUrl to reach the SNR agent DaemonSet")
+
+	// A successful patch can leave the previous DaemonSet generation fully ready
+	// until the SNR controller reconciles. Check the rendered value first so the
+	// availability wait cannot return against the pre-restore pod template.
+	Eventually(func(assertion Gomega) {
+		agentDS := &appsv1.DaemonSet{}
+		assertion.Expect(APIClient.Get(context.TODO(), client.ObjectKey{
+			Name: snrparams.AgentDaemonSetName, Namespace: medik8sparams.OperatorNs,
+		}, agentDS)).To(Succeed(), "Failed to get SNR agent DaemonSet %q", snrparams.AgentDaemonSetName)
+		assertion.Expect(agentDS.Spec.Template.Spec.Containers).To(ContainElement(SatisfyAll(
+			HaveField("Name", snrparams.ManagerContainerName),
+			HaveField("Env", ContainElement(corev1.EnvVar{
+				Name: snrparams.EndpointHealthCheckURLEnvVarName, Value: originalURL,
+			})),
+		)), "SNR agent DaemonSet %q must render the restored endpoint %q",
+			snrparams.AgentDaemonSetName, originalURL)
+	}, snrparams.DSPodRestartTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
+		"Restored EndpointHealthCheckUrl must reach the SNR agent DaemonSet")
+
+	By("Waiting for the SNR agent DaemonSet rollout after endpoint restoration")
+	waitForSNRAgentDaemonSetAvailable()
 }
