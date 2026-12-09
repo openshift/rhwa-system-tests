@@ -2,8 +2,10 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -68,55 +70,11 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 
 		BeforeAll(func() {
 			ctx := context.Background()
-
-			By("Checking SSH access is available for kubelet stop/start")
-			if !isSSHAvailable() {
-				Skip("SSH not available -- the NHC lease interop test needs SSH to stop and restart kubelet on the worker")
-			}
-
-			By("Registering NMO API scheme")
-			err := APIClient.AttachScheme(nmov1beta1.AddToScheme)
-			Expect(err).ToNot(HaveOccurred(), "Failed to register NMO scheme")
-
-			By("Verifying NMO deployment is Ready")
-			nmoDeployment, err := deployment.Pull(
-				APIClient, nmoparams.OperatorDeploymentName, medik8sparams.OperatorNs)
-			Expect(err).ToNot(HaveOccurred(), "Failed to get NMO deployment")
-			Expect(nmoDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
-				"NMO deployment is not Ready")
-
-			By("Verifying NHC is installed")
-			if !isNHCCRDInstalled(ctx) {
-				Skip(fmt.Sprintf("NodeHealthCheck CRD %s not found -- OCP-65652 requires NHC alongside NMO",
-					nmoparams.NHCCRDName))
-			}
-
-			By("Verifying NHC deployment is Ready")
-			nhcDeployment, err := deployment.Pull(
-				APIClient, nmoparams.NHCOperatorDeploymentName, medik8sparams.OperatorNs)
-			Expect(err).ToNot(HaveOccurred(), "Failed to get NHC deployment")
-			Expect(nhcDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
-				"NHC deployment is not Ready")
-
-			By("Deleting every NodeHealthCheck CR so no other NHC competes for the node lease")
-			deleteAllNHCs(ctx)
-
-			By("Creating the TestRemediation fixture the NHC CR will point at")
-			// Registered before the setup call: a failure part-way through the fixture
-			// must still tear down whatever was created.
-			DeferCleanup(func() { cleanupLeaseTestRemediation(ctx) })
-			setupLeaseTestRemediation(ctx)
-
-			By("Removing leftover TestRemediation CRs from a previous interrupted run")
-			preCleanLeaseTestRemediationCRs(ctx)
-
-			By("Selecting a worker node that hosts neither the NMO controller pod nor the SSH bastion")
-			targetNodeName = selectLeaseTargetWorker(ctx)
+			targetNodeName = leaseInteropBeforeAll(ctx, leaseInteropVariant{
+				selectTarget:   selectLeaseTargetWorker,
+				preCleanBudget: nmoparams.MaintenanceTimeout,
+			})
 			nmCRName = nmoparams.NMNamePrefix + targetNodeName
-			By(fmt.Sprintf("Selected worker node %s", targetNodeName))
-
-			By("Pre-cleaning any stale NodeMaintenance CR targeting the selected node")
-			deleteNMsForNode(ctx, targetNodeName, nmoparams.MaintenanceTimeout)
 		})
 
 		It("Verify NMO does not maintain a worker node leased by NHC and maintains it once remediation ends",
@@ -126,25 +84,34 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease",
 				timeline := map[string]string{}
 
 				// Registered before anything disruptive: a failure in any later step
-				// must still delete the CRs and recover the node.
+				// must still delete the CRs and recover the node. The timeline is
+				// reported from the cleanup so a failed spec still carries the
+				// partial timeline -- the best forensic record of a lease hand-over.
 				DeferCleanup(func() {
+					AddReportEntry("lease-blocked-timeline", timeline)
 					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName)
 				})
 
-				verifyNHCRemediatesAndHoldsLease(ctx, targetNodeName, timeline)
-				verifyMaintenanceBlockedByNHCLease(ctx, targetNodeName, nmCRName, timeline)
-				verifyMaintenanceSucceedsAfterLeaseRelease(ctx, targetNodeName, nmCRName, timeline)
-				AddReportEntry("lease-blocked-timeline", timeline)
+				verifyNHCRemediatesAndHoldsLease(
+					ctx, targetNodeName, nmoparams.NHCLeaseWorkerSelectorKey, timeline)
+				verifyMaintenanceBlockedByNHCLease(
+					ctx, targetNodeName, nmCRName, nmoparams.NHCLeaseBlockedReason, timeline)
+				verifyMaintenanceSucceedsAfterLeaseRelease(
+					ctx, targetNodeName, nmCRName,
+					nmoparams.MaintenanceTimeout, nmoparams.UncordonTimeout, timeline)
 			})
 	})
 
-// verifyNHCRemediatesAndHoldsLease creates the NHC CR, stops kubelet on the target
-// worker, and verifies NHC enters Remediating and takes the node lease. The
-// NodeMaintenance is only created once both are observed, so the blocked window that
-// follows starts from a state where NHC demonstrably holds the lease.
-func verifyNHCRemediatesAndHoldsLease(ctx context.Context, nodeName string, timeline map[string]string) {
+// verifyNHCRemediatesAndHoldsLease creates the NHC CR selecting the given node-role
+// label, stops kubelet on the target node, and verifies NHC enters Remediating and
+// takes the node lease. The NodeMaintenance is only created once both are observed, so
+// the blocked window that follows starts from a state where NHC demonstrably holds the
+// lease.
+func verifyNHCRemediatesAndHoldsLease(
+	ctx context.Context, nodeName, selectorKey string, timeline map[string]string,
+) {
 	GinkgoHelper()
-	createLeaseNHC(ctx)
+	createLeaseNHC(ctx, selectorKey)
 
 	By(fmt.Sprintf("Stopping kubelet on node %s via SSH", nodeName))
 	Expect(helpers.StopKubeletSSH(ctx, APIClient, nodeName, nmoparams.SSHTimeout)).To(Succeed(),
@@ -172,22 +139,22 @@ func verifyNHCRemediatesAndHoldsLease(ctx context.Context, nodeName string, time
 	timeline["leaseTakenByNHC"] = time.Now().UTC().Format(time.RFC3339)
 }
 
-// verifyMaintenanceBlockedByNHCLease creates the NodeMaintenance CR while NHC holds
-// the lease and verifies the block for the whole 180s window (Python reference:
-// timeout=180): the CR stays in the Running phase, its status.lastError names the NHC
-// as the lease holder, and the lease stays with NHC. Running -- not Failed -- is the
-// expected phase: NMO accepted the CR and keeps retrying the lease, which is what
-// makes the later completion a meaningful positive control.
+// verifyMaintenanceBlockedByNHCLease creates the NodeMaintenance CR -- recording the
+// scenario's own reason -- while NHC holds the lease, and verifies the block for the
+// whole 180s window (Python reference: timeout=180): the CR stays in the Running
+// phase, its status.lastError names the NHC as the lease holder, and the lease stays
+// with NHC. Running -- not Failed -- is the expected phase: NMO accepted the CR and
+// keeps retrying the lease, which is what makes the later completion a meaningful
+// positive control.
 func verifyMaintenanceBlockedByNHCLease(
-	ctx context.Context, nodeName, nmCRName string, timeline map[string]string,
+	ctx context.Context, nodeName, nmCRName, reason string, timeline map[string]string,
 ) {
 	GinkgoHelper()
 	expectedLastError := nmoparams.NHCLeaseBlockedErrorPrefix +
 		nmoparams.NHCLeaseHolderPrefix + nmoparams.NHCLeaseCRName
 
 	By(fmt.Sprintf("Creating NodeMaintenance CR %s for node %s", nmCRName, nodeName))
-	Expect(APIClient.Create(ctx, newNodeMaintenanceWithReason(
-		nmCRName, nodeName, nmoparams.NHCLeaseBlockedReason))).To(Succeed(),
+	Expect(APIClient.Create(ctx, newNodeMaintenanceWithReason(nmCRName, nodeName, reason))).To(Succeed(),
 		"Failed to create NodeMaintenance CR %s", nmCRName)
 	timeline["nmCreated"] = time.Now().UTC().Format(time.RFC3339)
 
@@ -230,6 +197,12 @@ func verifyMaintenanceBlockedByNHCLease(
 func blockedWindowHolds(ctx context.Context, nodeName, nmCRName, expectedLastError string) (bool, error) {
 	current := &nmov1beta1.NodeMaintenance{}
 	if err := APIClient.Get(ctx, client.ObjectKey{Name: nmCRName}, current); err != nil {
+		if k8serrors.IsNotFound(err) {
+			GinkgoWriter.Printf("Lease window violated: NodeMaintenance %s disappeared\n", nmCRName)
+
+			return false, nil
+		}
+
 		return false, fmt.Errorf("getting NodeMaintenance %s: %w", nmCRName, err)
 	}
 
@@ -252,6 +225,12 @@ func blockedWindowHolds(ctx context.Context, nodeName, nmCRName, expectedLastErr
 		Namespace: nmoparams.LeaseNamespace,
 		Name:      nodeLeaseName(nodeName),
 	}, lease); err != nil {
+		if k8serrors.IsNotFound(err) {
+			GinkgoWriter.Printf("Lease window violated: lease %s is gone\n", nodeLeaseName(nodeName))
+
+			return false, nil
+		}
+
 		return false, fmt.Errorf("getting lease %s/%s: %w",
 			nmoparams.LeaseNamespace, nodeLeaseName(nodeName), err)
 	}
@@ -262,8 +241,8 @@ func blockedWindowHolds(ctx context.Context, nodeName, nmCRName, expectedLastErr
 		holder = *lease.Spec.HolderIdentity
 	}
 
-	if !strings.Contains(holder, expectedHolder) {
-		GinkgoWriter.Printf("Lease window violated: lease %s holder is %q, want substring %q\n",
+	if holder != expectedHolder {
+		GinkgoWriter.Printf("Lease window violated: lease %s holder is %q, want %q\n",
 			nodeLeaseName(nodeName), holder, expectedHolder)
 
 		return false, nil
@@ -277,9 +256,12 @@ func blockedWindowHolds(ctx context.Context, nodeName, nmCRName, expectedLastErr
 // never finishes on its own -- and verifies the hand-over: NHC returns to Enabled, the
 // same NodeMaintenance that was blocked now completes, NMO takes the lease, and
 // deleting the NodeMaintenance leaves the node recovered and no lease in
-// medik8s-leases at all.
+// medik8s-leases at all. maintenanceBudget paces the maintenance-completion waits
+// (control-plane drains exceed the worker scale); teardownBudget paces the
+// NodeMaintenance deletion and the final uncordon wait.
 func verifyMaintenanceSucceedsAfterLeaseRelease(
-	ctx context.Context, nodeName, nmCRName string, timeline map[string]string,
+	ctx context.Context, nodeName, nmCRName string,
+	maintenanceBudget, teardownBudget time.Duration, timeline map[string]string,
 ) {
 	GinkgoHelper()
 	By(fmt.Sprintf("Starting kubelet on node %s via SSH", nodeName))
@@ -294,22 +276,91 @@ func verifyMaintenanceSucceedsAfterLeaseRelease(
 	waitForNHCPhaseValue(ctx, nmoparams.NHCLeaseCRName, nmoparams.NHCPhaseEnabled, nmoparams.NHCEnabledTimeout)
 
 	By("Verifying the previously blocked maintenance now succeeds")
-	assertMaintenanceSucceeded(ctx, nmCRName, nodeName)
+	assertMaintenanceSucceeded(ctx, nmCRName, nodeName, maintenanceBudget)
 	timeline["maintenanceSucceeded"] = time.Now().UTC().Format(time.RFC3339)
 
 	By("Verifying NMO holds the node lease")
 	assertMaintenanceLease(ctx, nodeName, true)
 
 	By(fmt.Sprintf("Deleting NodeMaintenance CR %s and waiting for removal", nmCRName))
-	deleteAndWaitForNMCR(ctx, nmCRName, nmoparams.UncordonTimeout)
+	deleteAndWaitForNMCR(ctx, nmCRName, teardownBudget)
 	timeline["nmDeleted"] = time.Now().UTC().Format(time.RFC3339)
 
 	By("Verifying the node is uncordoned, untainted and Ready after maintenance ended")
-	assertNodeCordonAndTaint(nodeName, false, nmoparams.UncordonTimeout)
+	assertNodeCordonAndTaint(nodeName, false, teardownBudget)
 	expectNodeReady(ctx, nodeName)
 
 	By(fmt.Sprintf("Verifying no lease remains in namespace %s", nmoparams.LeaseNamespace))
 	verifyNoLeasesRemain(ctx)
+}
+
+// leaseInteropVariant carries what differs between the worker and control-plane lease
+// interop specs: how the target node is selected, the budget for pre-cleaning stale
+// NodeMaintenance CRs targeting it, and the variant-specific topology guards that must
+// pass -- by Skip or by failure -- before anything is mutated on the cluster.
+type leaseInteropVariant struct {
+	selectTarget   func(ctx context.Context) string
+	preCleanBudget time.Duration
+	variantGuards  func(ctx context.Context)
+}
+
+// leaseInteropBeforeAll runs the setup shared by the NMO+NHC node lease interop
+// variants: operator readiness checks, the variant's topology guards, and the
+// target-node selection -- all skip-capable and all ahead of any cluster mutation.
+// Only then are competing NodeHealthCheck CRs deleted, the TestRemediation fixture
+// created and stale CRs pre-cleaned: a cluster whose guards pass but that has no
+// eligible target node Skips without having deleted anything. Returns the selected
+// target node name.
+func leaseInteropBeforeAll(ctx context.Context, variant leaseInteropVariant) string {
+	GinkgoHelper()
+	By("Checking SSH access is available for kubelet stop/start")
+	if !isSSHAvailable() {
+		Skip("SSH not available -- the NHC lease interop test needs SSH to stop and restart kubelet on the target node")
+	}
+
+	By("Registering NMO API scheme")
+	err := APIClient.AttachScheme(nmov1beta1.AddToScheme)
+	Expect(err).ToNot(HaveOccurred(), "Failed to register NMO scheme")
+
+	By("Verifying NMO deployment is Ready")
+	assertNMODeploymentReady()
+
+	By("Verifying NHC is installed")
+	if !isNHCCRDInstalled(ctx) {
+		Skip(fmt.Sprintf("NodeHealthCheck CRD %s not found -- the NHC lease interop test requires NHC alongside NMO",
+			nmoparams.NHCCRDName))
+	}
+
+	By("Verifying NHC deployment is Ready")
+	nhcDeployment, err := deployment.Pull(
+		APIClient, nmoparams.NHCOperatorDeploymentName, medik8sparams.OperatorNs)
+	Expect(err).ToNot(HaveOccurred(), "Failed to get NHC deployment")
+	Expect(nhcDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
+		"NHC deployment is not Ready")
+
+	if variant.variantGuards != nil {
+		variant.variantGuards(ctx)
+	}
+
+	targetNodeName := variant.selectTarget(ctx)
+	By(fmt.Sprintf("Selected target node %s", targetNodeName))
+
+	By("Deleting every NodeHealthCheck CR so no other NHC competes for the node lease")
+	deleteAllNHCs(ctx)
+
+	By("Creating the TestRemediation fixture the NHC CR will point at")
+	// Registered before the setup call: a failure part-way through the fixture
+	// must still tear down whatever was created.
+	DeferCleanup(func() { cleanupLeaseTestRemediation(ctx) })
+	setupLeaseTestRemediation(ctx)
+
+	By("Removing leftover TestRemediation CRs from a previous interrupted run")
+	preCleanLeaseTestRemediationCRs(ctx)
+
+	By("Pre-cleaning any stale NodeMaintenance CR targeting the selected node")
+	deleteNMsForNode(ctx, targetNodeName, variant.preCleanBudget)
+
+	return targetNodeName
 }
 
 // expectNodeReady blocks until the node reports Ready, with the suite's reboot budget.
@@ -392,7 +443,9 @@ func isNHCCRDInstalled(ctx context.Context) bool {
 
 // deleteAllNHCs deletes every NodeHealthCheck CR in the cluster and waits until each
 // is gone, mirroring the Python setup_env_for_nhc_tests: any live NHC selecting
-// workers would compete for the node lease once NMO or NHC takes it.
+// workers would compete for the node lease once NMO or NHC takes it. Deletion is a
+// precondition of the spec, not cleanup: a CR that survives the best-effort delete
+// fails the setup instead of silently competing for the lease mid-test.
 func deleteAllNHCs(ctx context.Context) {
 	GinkgoHelper()
 	nhcList := &unstructured.UnstructuredList{}
@@ -409,6 +462,24 @@ func deleteAllNHCs(ctx context.Context) {
 		By(fmt.Sprintf("Deleting NodeHealthCheck CR %s", name))
 		deleteObjectBestEffort(ctx, &nhcList.Items[i], "NodeHealthCheck "+name)
 	}
+
+	remaining := &unstructured.UnstructuredList{}
+	remaining.SetGroupVersionKind(nhcListGVK)
+	Expect(APIClient.List(ctx, remaining)).To(Succeed(), "Failed to re-list NodeHealthCheck CRs")
+	Expect(remaining.Items).To(BeEmpty(),
+		"Every NodeHealthCheck CR must be deleted before the lease interop test starts; "+
+			"a survivor would compete for the node lease: %s", unstructuredNames(remaining))
+}
+
+// unstructuredNames renders the names of the objects in an unstructured list, for
+// failure messages.
+func unstructuredNames(list *unstructured.UnstructuredList) string {
+	names := make([]string, 0, len(list.Items))
+	for i := range list.Items {
+		names = append(names, list.Items[i].GetName())
+	}
+
+	return strings.Join(names, ", ")
 }
 
 // selectLeaseTargetWorker returns the name of a random Ready, schedulable,
@@ -419,6 +490,7 @@ func deleteAllNHCs(ctx context.Context) {
 // reference picked any worker-label node without these filters.
 func selectLeaseTargetWorker(ctx context.Context) string {
 	GinkgoHelper()
+	By("Selecting a worker node that hosts neither the NMO controller pod nor the SSH bastion")
 	_, nmoPodNodeName := nmoControllerPod()
 	bastionNodes, err := helpers.SSHBastionNodes(ctx, APIClient)
 	Expect(err).ToNot(HaveOccurred(), "Failed to list SSH bastion nodes")
@@ -427,7 +499,7 @@ func selectLeaseTargetWorker(ctx context.Context) string {
 	Expect(err).ToNot(HaveOccurred(), "Failed to list schedulable worker nodes")
 	candidates := make([]corev1.Node, 0, len(eligible))
 	for _, node := range eligible {
-		if !containsName(excluded, node.Name) {
+		if !slices.Contains(excluded, node.Name) {
 			candidates = append(candidates, node)
 		}
 	}
@@ -444,36 +516,27 @@ func selectLeaseTargetWorker(ctx context.Context) string {
 	return candidates[rand.Intn(len(candidates))].Name
 }
 
-// containsName reports whether names contains name.
-func containsName(names []string, name string) bool {
-	for _, candidate := range names {
-		if candidate == name {
-			return true
-		}
-	}
-
-	return false
-}
-
-// createLeaseNHC creates the test's NodeHealthCheck CR and waits until it is Enabled,
-// proving NHC observes the workers as healthy before the disruption starts.
-func createLeaseNHC(ctx context.Context) {
+// createLeaseNHC creates the test's NodeHealthCheck CR selecting the given node-role
+// label and waits until it is Enabled, proving NHC observes the selected nodes as
+// healthy before the disruption starts.
+func createLeaseNHC(ctx context.Context, selectorKey string) {
 	GinkgoHelper()
-	By(fmt.Sprintf("Creating NodeHealthCheck CR %s pointing at the TestRemediation template",
-		nmoparams.NHCLeaseCRName))
-	Expect(APIClient.Create(ctx, buildLeaseNHC(nmoparams.NHCLeaseCRName))).To(Succeed(),
+	By(fmt.Sprintf("Creating NodeHealthCheck CR %s selecting %s and pointing at the TestRemediation template",
+		nmoparams.NHCLeaseCRName, selectorKey))
+	Expect(APIClient.Create(ctx, buildLeaseNHC(nmoparams.NHCLeaseCRName, selectorKey))).To(Succeed(),
 		"Failed to create NodeHealthCheck CR %s", nmoparams.NHCLeaseCRName)
 
 	By("Waiting for NHC to become Enabled before the disruption")
 	waitForNHCPhaseValue(ctx, nmoparams.NHCLeaseCRName, nmoparams.NHCPhaseEnabled, nmoparams.NHCEnabledTimeout)
 }
 
-// buildLeaseNHC builds the NodeHealthCheck CR for the lease interop test: worker
-// selector, minHealthy 30%, 30s unhealthy conditions and the TestRemediation dummy
-// template. It mirrors the Python reference's nhc-node-lease-test CR (node-health-
-// checks.yaml with the remediationTemplate overridden to the test fixture) and the
+// buildLeaseNHC builds the NodeHealthCheck CR for the lease interop tests: a selector
+// on the given node-role label, minHealthy 30%, 30s unhealthy conditions and the
+// TestRemediation dummy template. It mirrors the Python reference's
+// nhc-node-lease-test CR (node-health-checks.yaml with the remediationTemplate
+// overridden to the test fixture and the selector key swapped per variant) and the
 // NHC suite's buildNHCWithTestRemediation.
-func buildLeaseNHC(name string) *unstructured.Unstructured {
+func buildLeaseNHC(name, selectorKey string) *unstructured.Unstructured {
 	nhc := &unstructured.Unstructured{}
 	nhc.SetGroupVersionKind(nhcGVK)
 	nhc.SetName(name)
@@ -487,7 +550,7 @@ func buildLeaseNHC(name string) *unstructured.Unstructured {
 		"selector": map[string]interface{}{
 			"matchExpressions": []interface{}{
 				map[string]interface{}{
-					"key": "node-role.kubernetes.io/worker", "operator": "Exists",
+					"key": selectorKey, "operator": "Exists",
 				},
 			},
 		},
@@ -509,6 +572,11 @@ func nodeLeaseName(nodeName string) string {
 	return "node-" + nodeName
 }
 
+// errNoNHCPhase marks a NodeHealthCheck CR that exists without a status.phase yet --
+// the controller has not reconciled since creation. waitForNHCPhaseValue retries it
+// instead of failing the wait on the first poll.
+var errNoNHCPhase = errors.New("NodeHealthCheck has no status.phase")
+
 // getNHCPhaseValue reads the current status.phase of the named NodeHealthCheck CR,
 // fetching it fresh on every call.
 func getNHCPhaseValue(ctx context.Context, name string) (string, error) {
@@ -524,7 +592,7 @@ func getNHCPhaseValue(ctx context.Context, name string) (string, error) {
 	}
 
 	if !found {
-		return "", fmt.Errorf("NodeHealthCheck %s has no status.phase", name)
+		return "", fmt.Errorf("%w: %s", errNoNHCPhase, name)
 	}
 
 	return phase, nil
@@ -538,7 +606,7 @@ func waitForNHCPhaseValue(ctx context.Context, name, expectedPhase string, timeo
 	GinkgoHelper()
 	Eventually(func() (string, error) {
 		phase, err := getNHCPhaseValue(ctx, name)
-		if err != nil && strings.Contains(err.Error(), "has no status.phase") {
+		if errors.Is(err, errNoNHCPhase) {
 			return "", nil
 		}
 
@@ -548,10 +616,10 @@ func waitForNHCPhaseValue(ctx context.Context, name, expectedPhase string, timeo
 }
 
 // waitForNHCLeaseHolder waits until the node's lease is held by the NHC CR. The
-// holder identity is matched by substring, as in the Python reference; the observed
-// value is logged on every poll so the first live run can confirm the exact format
-// before this is tightened to an equality check. A lease that does not exist yet is
-// retried: NHC creates it as remediation starts, which can lag the Remediating phase.
+// holder identity is matched exactly: the format NodeHealthCheck-<CR name> was
+// confirmed by the worker variant's live run, so a partial match could only hide a
+// malformed identity. A lease that does not exist yet is retried: NHC creates it as
+// remediation starts, which can lag the Remediating phase.
 func waitForNHCLeaseHolder(ctx context.Context, nodeName, nhcName string) {
 	GinkgoHelper()
 	expected := nmoparams.NHCLeaseHolderPrefix + nhcName
@@ -576,20 +644,24 @@ func waitForNHCLeaseHolder(ctx context.Context, nodeName, nhcName string) {
 		GinkgoWriter.Printf("Lease %s holder identity: %q\n", nodeLeaseName(nodeName), *lease.Spec.HolderIdentity)
 
 		return *lease.Spec.HolderIdentity, nil
-	}, nmoparams.LeaseTimeout, nmoparams.DefaultPollInterval).Should(ContainSubstring(expected),
+	}, nmoparams.LeaseTimeout, nmoparams.DefaultPollInterval).Should(Equal(expected),
 		"Node %s lease should be held by NHC %s while remediation is in progress", nodeName, nhcName)
 }
 
 // recoverLeaseTestNode restores the cluster after the lease interop scenario. The
-// NHC CR is deleted first -- it is the component that could act on the released
-// lease -- then the NodeMaintenance CR (NMO's stopMaintenance uncordons and untaints
-// through the API and needs no running kubelet), then kubelet is restarted over SSH
-// only when the node is actually NotReady (a start on a running kubelet is a no-op,
-// but flaky SSH against a healthy node would burn the full retry budget). Every step
+// NodeMaintenance CR is deleted first: NMO's stopMaintenance uncordons and untaints
+// through the API and needs no running kubelet, and deleting it first closes the window
+// in which the NHC CR's deletion could release the lease and let the still-existing
+// blocked maintenance start draining a node whose kubelet is stopped. The NHC CR
+// follows, then kubelet is restarted over SSH only when the node is actually NotReady,
+// and finally the node is waited back to Ready, uncordoned and untainted. Every step
 // is best-effort: a failure logs a warning and the remaining steps still run, so one
 // failing step can never leave a worker NotReady for the rest of the suite.
 func recoverLeaseTestNode(nodeName, nmName, nhcName string) {
 	cleanupCtx := context.Background()
+
+	By(fmt.Sprintf("Cleanup: deleting NodeMaintenance CR %s if it still exists", nmName))
+	deleteNMBestEffort(cleanupCtx, nmName)
 
 	By(fmt.Sprintf("Cleanup: deleting NodeHealthCheck CR %s if it still exists", nhcName))
 	nhc := &unstructured.Unstructured{}
@@ -597,23 +669,8 @@ func recoverLeaseTestNode(nodeName, nmName, nhcName string) {
 	nhc.SetName(nhcName)
 	deleteObjectBestEffort(cleanupCtx, nhc, "NodeHealthCheck "+nhcName)
 
-	By(fmt.Sprintf("Cleanup: deleting NodeMaintenance CR %s if it still exists", nmName))
-	deleteNMBestEffort(cleanupCtx, nmName)
-
 	By(fmt.Sprintf("Cleanup: starting kubelet on node %s if it is NotReady", nodeName))
-	node := &corev1.Node{}
-	getErr := APIClient.Get(cleanupCtx, client.ObjectKey{Name: nodeName}, node)
-	if getErr != nil || !helpers.IsNodeReady(node) {
-		// On a read failure the node state is unknown, so attempt the restart anyway:
-		// starting an already-running kubelet is a no-op, a missed restart is not.
-		if sshErr := helpers.StartKubeletSSHWithRetry(
-			cleanupCtx, APIClient, nodeName, nmoparams.RebootTimeout, GinkgoWriter.Printf,
-		); sshErr != nil {
-			GinkgoWriter.Printf("WARNING: failed to restart kubelet on %s: %v\n", nodeName, sshErr)
-			AddReportEntry("lease-interop-kubelet-restart-failed",
-				fmt.Sprintf("node %s: %v", nodeName, sshErr))
-		}
-	}
+	restartKubeletIfNotReadyBestEffort(cleanupCtx, nodeName, "lease-interop-kubelet-restart-failed")
 
 	By(fmt.Sprintf("Cleanup: waiting for node %s to become Ready, uncordoned and untainted", nodeName))
 	waitForNodeRecoveryBestEffort(cleanupCtx, nodeName)
@@ -629,16 +686,12 @@ func setupLeaseTestRemediation(ctx context.Context) {
 	By("Creating TestRemediationTemplate CRD")
 	trtCRD := buildLeaseTestCRD(nmoparams.TestRemediationTemplateCRDName,
 		"TestRemediationTemplate", "testremediationtemplates", "testremediationtemplate", "trt")
-	if err := APIClient.Create(ctx, trtCRD); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create TestRemediationTemplate CRD: %v", err))
-	}
+	createLeaseFixtureObject(ctx, trtCRD, "TestRemediationTemplate CRD")
 
 	By("Creating TestRemediation CRD")
 	trCRD := buildLeaseTestCRD(nmoparams.TestRemediationCRDName,
 		"TestRemediation", "testremediations", "testremediation", "tr")
-	if err := APIClient.Create(ctx, trCRD); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create TestRemediation CRD: %v", err))
-	}
+	createLeaseFixtureObject(ctx, trCRD, "TestRemediation CRD")
 
 	By("Waiting for both CRDs to become Established")
 	waitForLeaseCRDEstablished(ctx, nmoparams.TestRemediationTemplateCRDName)
@@ -665,9 +718,7 @@ func setupLeaseTestRemediation(ctx context.Context) {
 			},
 		},
 	}
-	if err := APIClient.Create(ctx, trtCR); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create TestRemediationTemplate CR: %v", err))
-	}
+	createLeaseFixtureObject(ctx, trtCR, "TestRemediationTemplate CR")
 
 	By("Creating RBAC for the NHC controller to manage TestRemediation CRs")
 	clusterRole := &rbacv1.ClusterRole{
@@ -678,10 +729,7 @@ func setupLeaseTestRemediation(ctx context.Context) {
 			Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
 		}},
 	}
-	if err := APIClient.Create(ctx, clusterRole); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create ClusterRole: %v", err))
-	}
-
+	createLeaseFixtureObject(ctx, clusterRole, "ClusterRole")
 	clusterRoleBinding := &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: nmoparams.TestRemediationClusterRoleBindingName},
 		Subjects: []rbacv1.Subject{{
@@ -695,8 +743,42 @@ func setupLeaseTestRemediation(ctx context.Context) {
 			Name:     nmoparams.TestRemediationClusterRoleName,
 		},
 	}
-	if err := APIClient.Create(ctx, clusterRoleBinding); err != nil && !k8serrors.IsAlreadyExists(err) {
-		Fail(fmt.Sprintf("Failed to create ClusterRoleBinding: %v", err))
+	createLeaseFixtureObject(ctx, clusterRoleBinding, "ClusterRoleBinding")
+}
+
+// createLeaseFixtureObject creates a TestRemediation fixture object, waiting out a
+// namesake stuck in deletion first: an interrupted previous run can leave an object
+// with a DeletionTimestamp, and tolerating AlreadyExists alone would keep using an
+// object that is on its way out and never becomes usable.
+func createLeaseFixtureObject(ctx context.Context, obj client.Object, description string) {
+	GinkgoHelper()
+	probe, ok := obj.DeepCopyObject().(client.Object)
+	if !ok {
+		Fail(fmt.Sprintf("cannot probe %s: not a client.Object", description))
+	}
+
+	Eventually(func() (bool, error) {
+		err := APIClient.Get(ctx, client.ObjectKeyFromObject(obj), probe)
+		if k8serrors.IsNotFound(err) {
+			return true, nil
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("getting %s: %w", description, err)
+		}
+
+		if !probe.GetDeletionTimestamp().IsZero() {
+			GinkgoWriter.Printf("%s %s is still deleting, waiting\n", description, probe.GetName())
+
+			return false, nil
+		}
+
+		return true, nil
+	}, nmoparams.TestRemediationFixtureDeletionTimeout, nmoparams.DefaultPollInterval).Should(BeTrue(),
+		"%s %s stuck in deletion from a previous run", description, obj.GetName())
+
+	if err := APIClient.Create(ctx, obj); err != nil && !k8serrors.IsAlreadyExists(err) {
+		Fail(fmt.Sprintf("Failed to create %s: %v", description, err))
 	}
 }
 
@@ -824,10 +906,15 @@ func deleteLeaseFixtureObject(ctx context.Context, obj client.Object, descriptio
 					return true, nil
 				}
 
+				GinkgoWriter.Printf("WARNING: getting %s during deletion failed, retrying: %v\n",
+					description, err)
+
 				return false, nil
 			}
 
 			if delErr := APIClient.Delete(ctx, obj); delErr != nil && !k8serrors.IsNotFound(delErr) {
+				GinkgoWriter.Printf("WARNING: deleting %s failed, retrying: %v\n", description, delErr)
+
 				return false, nil
 			}
 
