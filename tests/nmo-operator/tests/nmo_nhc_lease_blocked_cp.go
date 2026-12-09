@@ -50,6 +50,7 @@ var _ = Describe("NMO Maintenance Blocked by NHC Node Lease on Control-Plane",
 		labels.PlatformAny,
 		labels.FrequencyWeekly,
 		labels.ComponentRemediation,
+		labels.StabilityCandidate,
 	),
 	func() {
 		var (
