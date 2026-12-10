@@ -310,6 +310,32 @@ const (
 	// NetworkPolicyStabilityWindow is how long the NetworkPolicy's resolved
 	// ipBlock egress rule must remain unchanged after the rapid changes settle.
 	NetworkPolicyStabilityWindow = 30 * time.Second
+
+	// --- Namespace-restriction ValidatingAdmissionPolicy (RHWA-2348 / RHSB-2026-022) ---.
+
+	// SNRNamespaceRestrictionVAPName is the name of the ValidatingAdmissionPolicy
+	// that restricts SelfNodeRemediation creation to the operator namespace.
+	// Matches the example published at
+	// https://github.com/medik8s/self-node-remediation/pull/407.
+	SNRNamespaceRestrictionVAPName = "selfnoderemediation-namespace-prefix"
+
+	// SNRNamespaceRestrictionVAPBindingName is the name of the
+	// ValidatingAdmissionPolicyBinding for SNRNamespaceRestrictionVAPName.
+	SNRNamespaceRestrictionVAPBindingName = "selfnoderemediation-namespace-prefix"
+
+	// SNRNamespaceRestrictionExpression is the CEL expression enforcing the
+	// namespace prefix, taken verbatim from the published example.
+	SNRNamespaceRestrictionExpression = "request.namespace.startsWith('openshift-workload-availability')"
+
+	// SNRNamespaceRestrictionDeniedNamespace is a namespace that always exists
+	// but does not start with the required prefix, used to prove the policy
+	// denies SelfNodeRemediation creation there.
+	SNRNamespaceRestrictionDeniedNamespace = "default"
+
+	// SNRNamespaceRestrictionDenyMessageFmt is the exact deny message rendered
+	// by the policy's messageExpression; %q is the denied namespace.
+	SNRNamespaceRestrictionDenyMessageFmt = "SelfNodeRemediation can only be created in a namespace " +
+		"starting with \"openshift-workload-availability\", not in %q"
 )
 
 // WorkloadTestImage is the container image used for test workload pods.

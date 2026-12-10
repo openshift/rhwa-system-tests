@@ -387,3 +387,21 @@ and rapid successive changes.
 - **Environment**: Connected or disconnected
 - **Standalone**: `ginkgo --label-filter="operator:snr && tier:smoke" --focus="manages the agent DaemonSet NetworkPolicy" ./tests/snr-operator/...`
 - **Pass criteria**: `NetworkPolicy` exists, owned by the config CR, with the expected static rules; recreated after deletion; `ipBlock` egress rule tracks `EndpointHealthCheckUrl` through resolution, a DNS flip, and rapid changes, converging to and holding a single rule with no allow-all fallback. See [docs/TESTCASES/rhwa-1645.md](../../docs/TESTCASES/rhwa-1645.md).
+
+### 22. Verify SNR Namespace-Restriction ValidatingAdmissionPolicy ([RHWA-2348](https://redhat.atlassian.net/browse/RHWA-2348))
+
+Mitigates [RHSB-2026-022](https://access.redhat.com/security/vulnerabilities/RHSB-2026-022):
+in an `AllNamespaces` install, any namespace admin/editor could create a
+`SelfNodeRemediation` naming an arbitrary node and get it fenced. The test
+creates the `selfnoderemediation-namespace-prefix` `ValidatingAdmissionPolicy`
+and binding (modeled on the example in
+[self-node-remediation#407](https://github.com/medik8s/self-node-remediation/pull/407)),
+then dry-run creates a `SelfNodeRemediation` outside
+`openshift-workload-availability` (denied) and inside it (allowed). Nothing is
+persisted or fenced. Full specification: [docs/TESTCASES/rhwa-2348.md](../../docs/TESTCASES/rhwa-2348.md).
+
+- **Operators**: SNR v5.8.0+, OCP ≥ 4.17 / Kubernetes ≥ 1.30 (VAP is GA)
+- **Cluster**: Any topology
+- **Environment**: Connected or disconnected
+- **Standalone**: `ginkgo --label-filter="operator:snr && tier:acceptance" --focus="SelfNodeRemediation creation outside openshift-workload-availability" ./tests/snr-operator/...`
+- **Pass criteria**: dry-run create outside the operator namespace is rejected with the policy's exact deny message; dry-run create inside it succeeds; the VAP and its binding are removed in cleanup
