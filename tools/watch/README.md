@@ -18,6 +18,7 @@ for the person running the test, not for the test itself.
 | ------ | ------- | ----------- |
 | [`snr-watch.sh`](snr-watch.sh) | Nodes (`Ready`, cordon, boot ID, taint keys), `SelfNodeRemediation` and `NodeHealthCheck` CRs, the live `minPeersForRemediation`, and the agent pods with their ages | [`rhwa-1972`](../../docs/TESTCASES/rhwa-1972.md) — suits any destructive SNR spec |
 | [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and acceptance and OOS confirmation times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
+| [`snr-vap-watch.sh`](snr-vap-watch.sh) | Whether the namespace-restriction `ValidatingAdmissionPolicy`/binding are found, their CEL expression/reason/deny message, and a safety panel of real `SelfNodeRemediation` CRs across the cluster (must stay empty) | [RHWA-2348](../../docs/TESTCASES/rhwa-2348.md) |
 
 ## `snr-watch.sh`
 
@@ -58,6 +59,29 @@ A rebooting node appears in three stages, and the last is the slowest:
 Requires only `oc` logged in and `awk`; it runs on Fedora Linux and macOS alike. Each tick
 is four small reads; raise `-n` to reduce API traffic. `SNR_WATCH_NS` overrides the
 namespace.
+
+## `snr-vap-watch.sh`
+
+```bash
+watch -n 5 -d tools/watch/snr-vap-watch.sh   # Linux, or macOS with `brew install watch`
+tools/watch/snr-vap-watch.sh --loop          # anywhere, no `watch` needed
+tools/watch/snr-vap-watch.sh                 # one snapshot and exit
+```
+
+Written for [RHWA-2348](../../docs/TESTCASES/rhwa-2348.md), the namespace-restriction
+`ValidatingAdmissionPolicy` test. That spec creates the policy and its binding itself in
+`BeforeAll` and only ever dry-run creates a `SelfNodeRemediation`, so there is nothing to
+watch roll out — the value here is confirming the policy was actually found with the
+expected CEL content, and confirming the dry-run never slipped into a real create.
+
+| Block | Shows |
+| ----- | ----- |
+| `namespace-restriction policy` | whether the `ValidatingAdmissionPolicy` is found, and its `expression`, `reason`, and `messageExpression` |
+| `namespace-restriction binding` | whether the `ValidatingAdmissionPolicyBinding` is found, and its `validationActions` (must read `Deny` once enforcing) |
+| `real SelfNodeRemediation CRs (must stay empty)` | every `SelfNodeRemediation` CR across all namespaces — any row here means something other than this test's dry-run created one |
+
+Requires only `oc` logged in; it runs on Fedora Linux and macOS alike. `SNR_VAP_NAME`
+overrides the policy/binding name watched.
 
 ## `sbr-watch.sh`
 
