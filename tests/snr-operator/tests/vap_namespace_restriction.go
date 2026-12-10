@@ -139,14 +139,10 @@ var _ = Describe(
 				"Failed to create ValidatingAdmissionPolicyBinding %q", snrparams.SNRNamespaceRestrictionVAPBindingName)
 		})
 
-		AfterAll(func() {
-			By("Removing the namespace-restriction VAP/VAPB created in BeforeAll")
-
-			deleteClusterScopedAndWait(context.TODO(), &admissionregistrationv1.ValidatingAdmissionPolicyBinding{},
-				snrparams.SNRNamespaceRestrictionVAPBindingName)
-			deleteClusterScopedAndWait(context.TODO(), &admissionregistrationv1.ValidatingAdmissionPolicy{},
-				snrparams.SNRNamespaceRestrictionVAPName)
-		})
+		// No AfterAll teardown for now: the VAP/VAPB are left on the cluster
+		// after this test so the mitigation keeps enforcing and can be
+		// inspected afterward. BeforeAll's stale-resource cleanup still
+		// handles re-running this spec.
 
 		It("Verify SelfNodeRemediation creation outside openshift-workload-availability is rejected",
 			reportxml.ID("2348"),
