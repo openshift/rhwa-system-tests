@@ -67,8 +67,9 @@ if ! command -v oc >/dev/null 2>&1; then
 fi
 
 # policy prints whether the ValidatingAdmissionPolicy is found and, when it
-# is, the CEL expression and deny message/reason it carries -- the fields
-# that must match the published example verbatim.
+# is, its spec as YAML -- so the matchConstraints, CEL expression, reason and
+# deny message can be read and checked against the published example
+# verbatim, not just guessed at from a summary.
 policy() {
 	if ! oc get validatingadmissionpolicy "$VAP_NAME" >/dev/null 2>&1; then
 		echo "  policy $VAP_NAME: NOT FOUND"
@@ -77,12 +78,13 @@ policy() {
 	fi
 
 	echo "  policy $VAP_NAME: found"
-	expr="$(oc get validatingadmissionpolicy "$VAP_NAME" -o jsonpath='{.spec.validations[0].expression}' 2>/dev/null)"
-	reason="$(oc get validatingadmissionpolicy "$VAP_NAME" -o jsonpath='{.spec.validations[0].reason}' 2>/dev/null)"
-	msg="$(oc get validatingadmissionpolicy "$VAP_NAME" -o jsonpath='{.spec.validations[0].messageExpression}' 2>/dev/null)"
-	echo "    expression: ${expr:-<unset>}"
-	echo "    reason:     ${reason:-<unset>}"
-	echo "    message:    ${msg:-<unset>}"
+	# Print spec: onward only -- metadata (uid, resourceVersion, ...) and
+	# status add noise without telling the runner anything they need, and the
+	# object is never updated in place, so resourceVersion would never move
+	# anyway.
+	oc get validatingadmissionpolicy "$VAP_NAME" -o yaml --show-managed-fields=false 2>/dev/null |
+		sed -n '/^spec:/,/^status:/p' |
+		sed '/^status:/d; s/^/    /'
 }
 
 # binding prints whether the ValidatingAdmissionPolicyBinding is found and,

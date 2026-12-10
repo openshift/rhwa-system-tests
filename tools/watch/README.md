@@ -76,7 +76,7 @@ expected CEL content, and confirming the dry-run never slipped into a real creat
 
 | Block | Shows |
 | ----- | ----- |
-| `namespace-restriction policy` | whether the `ValidatingAdmissionPolicy` is found, and its `expression`, `reason`, and `messageExpression` |
+| `namespace-restriction policy` | whether the `ValidatingAdmissionPolicy` is found, and when it is, its `spec:` as YAML (`matchConstraints`, CEL `expression`, `reason`, `messageExpression`) |
 | `namespace-restriction binding` | whether the `ValidatingAdmissionPolicyBinding` is found, and its `validationActions` (must read `Deny` once enforcing) |
 | `real SelfNodeRemediation CRs (must stay empty)` | every `SelfNodeRemediation` CR across all namespaces — any row here means something other than this test's dry-run created one |
 

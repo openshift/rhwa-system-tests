@@ -403,5 +403,6 @@ persisted or fenced. Full specification: [docs/TESTCASES/rhwa-2348.md](../../doc
 - **Operators**: SNR v5.8.0+, OCP ≥ 4.17 / Kubernetes ≥ 1.30 (VAP is GA)
 - **Cluster**: Any topology
 - **Environment**: Connected or disconnected
+- **Watching it**: `watch -n 5 -d tools/watch/snr-vap-watch.sh` shows whether the policy/binding are found, the policy's full `spec:` as YAML (CEL expression/reason/deny message), and a safety panel of real `SelfNodeRemediation` CRs (must stay empty) -- see [tools/watch](../../tools/watch/README.md)
 - **Standalone**: `ginkgo --label-filter="operator:snr && tier:acceptance" --focus="SelfNodeRemediation creation outside openshift-workload-availability" ./tests/snr-operator/...`
 - **Pass criteria**: dry-run create outside the operator namespace is rejected with the policy's exact deny message; dry-run create inside it succeeds; the VAP and its binding are removed in cleanup
