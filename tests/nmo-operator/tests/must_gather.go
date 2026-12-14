@@ -12,11 +12,9 @@ import (
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/deployment"
-	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/pod"
 	"github.com/rh-ecosystem-edge/eco-goinfra/pkg/reportxml"
 
 	nmov1beta1 "github.com/medik8s/node-maintenance-operator/api/v1beta1"
@@ -166,34 +164,10 @@ var _ = Describe("NMO Must-Gather Tests",
 	})
 
 // nmoControllerPod returns the name of a running NMO controller pod and the node hosting it.
-// The label selector alone is not NMO-specific: every RHWA operator carries
-// control-plane=controller-manager in the shared operator namespace, so the pods are also
-// filtered by the NMO deployment that owns them.
 func nmoControllerPod() (string, string) {
 	GinkgoHelper()
 
-	var selected *pod.Builder
-
-	Eventually(func() error {
-		allPods, listErr := pod.List(APIClient, medik8sparams.OperatorNs,
-			metav1.ListOptions{LabelSelector: nmoparams.OperatorControllerPodLabelSelector})
-		if listErr != nil {
-			return listErr
-		}
-
-		running := helpers.FilterRunningPods(
-			helpers.FilterPodsByDeployment(allPods, nmoparams.OperatorDeploymentName))
-		if len(running) == 0 {
-			return fmt.Errorf("no running NMO controller pod found in %s", medik8sparams.OperatorNs)
-		}
-
-		selected = running[0]
-
-		return nil
-	}, medik8sparams.DefaultTimeout, nmoparams.DefaultPollInterval).Should(Succeed(),
-		"A running NMO controller pod should be found")
-
-	return selected.Object.Name, selected.Object.Spec.NodeName
+	return controllerPodNode(nmoparams.OperatorDeploymentName)
 }
 
 // listAllNodeNames snapshots every node name in the cluster. It is taken before collection so
