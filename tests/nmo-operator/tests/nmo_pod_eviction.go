@@ -119,7 +119,7 @@ var _ = Describe("NMO Pod Eviction",
 				nmCR := newNodeMaintenanceWithReason(nmCRName, nmoPodNode, nmoparams.EvictionReason)
 				Expect(APIClient.Create(ctx, nmCR)).To(Succeed(),
 					"Failed to create NodeMaintenance %s for node %s", nmCRName, nmoPodNode)
-				waitForEvictionMaintenanceSucceeded(ctx, nmCRName)
+				waitForMaintenanceSucceeded(ctx, nmCRName, nmoparams.ControlPlaneMaintenanceTimeout)
 
 				By("Verifying the node is cordoned and carries both NoSchedule taints")
 
@@ -140,37 +140,6 @@ var _ = Describe("NMO Pod Eviction",
 				waitForNMOControllerOffNode(nmoPodNode)
 			})
 	})
-
-// waitForEvictionMaintenanceSucceeded waits until the NodeMaintenance CR reaches the
-// Succeeded phase. It does not reuse waitForMaintenanceSucceeded because that helper
-// budgets the 5-minute MaintenanceTimeout, while the eviction target is often a
-// control-plane node and the drain evicts the operator itself, which then resumes the
-// reconcile from its replacement pod -- the control-plane budget covers both.
-func waitForEvictionMaintenanceSucceeded(ctx context.Context, name string) {
-	GinkgoHelper()
-
-	By("Waiting for the NodeMaintenance to reach Succeeded phase")
-
-	Eventually(func() (nmov1beta1.MaintenancePhase, error) {
-		current := &nmov1beta1.NodeMaintenance{}
-		getErr := APIClient.Get(ctx, client.ObjectKey{Name: name}, current)
-		if errors.IsNotFound(getErr) {
-			// The CR we just created is gone -- no point retrying, fail immediately.
-			return "", StopTrying(fmt.Sprintf(
-				"NodeMaintenance %s disappeared while awaiting Succeeded phase", name)).Wrap(getErr)
-		}
-
-		if getErr != nil {
-			// Transient API errors keep polling until the timeout and surface in the
-			// failure message; only a CR that disappeared fails fast, via StopTrying.
-			return "", getErr
-		}
-
-		return current.Status.Phase, nil
-	}, nmoparams.ControlPlaneMaintenanceTimeout, nmoparams.DefaultPollInterval).Should(
-		Equal(nmov1beta1.MaintenanceSucceeded),
-		"NodeMaintenance %s did not reach Succeeded phase", name)
-}
 
 // assertNodeUnschedulableTaint verifies the node carries the
 // node.kubernetes.io/unschedulable NoSchedule taint, which the node controller adds to

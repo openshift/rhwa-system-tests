@@ -667,6 +667,43 @@ func StartKubeletSSH(
 	return runSSH(ctx, nodeIP, timeout, "sudo systemctl start kubelet")
 }
 
+// StopKubeletSSHWithRetry stops kubelet via SSH, retrying on transient SSH
+// failures. Mirrors StartKubeletSSHWithRetry; use this for the disruptive stop
+// of a remediation flow: on Prow AWS the SSH bastion has transient
+// unavailability windows (connection closed by the load balancer, banner
+// exchange timeouts) that outlast the two-attempt budget of StopKubeletSSH,
+// while the flow as a whole still waits minutes for the node to turn
+// NotReady. Each attempt delegates to StopKubeletSSH, so the connection-loss
+// suppression that treats a mid-command drop as a probable success is kept.
+// retryTimeout is the overall retry budget.
+func StopKubeletSSHWithRetry(
+	ctx context.Context, k8sClient client.Client,
+	nodeName string, retryTimeout time.Duration,
+	logf func(string, ...interface{}),
+) error {
+	if logf == nil {
+		logf = func(string, ...interface{}) {}
+	}
+
+	const (
+		sshAttemptTimeout = 15 * time.Second
+		sshRetryInterval  = 5 * time.Second
+	)
+
+	return wait.PollUntilContextTimeout(ctx, sshRetryInterval, retryTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			if err := StopKubeletSSH(ctx, k8sClient, nodeName, sshAttemptTimeout); err != nil {
+				logf("StopKubeletSSHWithRetry(%s): stop attempt failed, retrying: %v\n", nodeName, err)
+
+				return false, nil
+			}
+
+			logf("StopKubeletSSHWithRetry(%s): kubelet stopped\n", nodeName)
+
+			return true, nil
+		})
+}
+
 // StartKubeletSSHWithRetry starts kubelet via SSH, retrying on transient SSH
 // failures. Mirrors EnableKubeletSSH; use this when the remediator does not
 // reboot the node and recovery depends on a successful start. timeout is the

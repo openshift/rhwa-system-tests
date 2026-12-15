@@ -150,7 +150,7 @@ var _ = Describe("NMO+NHC Node Lease Interop",
 				// must still delete the CRs and recover the node. kubeletStopped is
 				// read through the closure, so cleanup sees the latest value.
 				DeferCleanup(func() {
-					recoverLeaseTestNode(targetNodeName, nmCRName, nmoparams.NHCLeaseCRName, kubeletStopped, false)
+					recoverLeaseTestNode(targetNodeName, nmCRName, kubeletStopped, false)
 				})
 
 				By(fmt.Sprintf("Creating NodeMaintenance CR %s for node %s", nmCRName, targetNodeName))
@@ -558,15 +558,15 @@ func waitForNHCLeaseHolder(ctx context.Context, nodeName, nhcName string) {
 // node.kubernetes.io/unschedulable taint (mirroring the notready spec's control-plane
 // cleanup): worker-scale budgets are documented as insufficient for control-plane
 // teardown.
-func recoverLeaseTestNode(nodeName, nmName, nhcName string, kubeletStopped, controlPlane bool) {
+func recoverLeaseTestNode(nodeName, nmName string, kubeletStopped, controlPlane bool) {
 	cleanupCtx := context.Background()
 
-	By(fmt.Sprintf("Cleanup: deleting NodeHealthCheck CR %s if it still exists", nhcName))
+	By(fmt.Sprintf("Cleanup: deleting NodeHealthCheck CR %s if it still exists", nmoparams.NHCLeaseCRName))
 	nhc := &unstructured.Unstructured{}
 	nhc.SetGroupVersionKind(nhcGVK)
-	nhc.SetName(nhcName)
-	if !deleteObjectBestEffort(cleanupCtx, nhc, "NodeHealthCheck "+nhcName) {
-		AddReportEntry("lease-interop-nhc-cleanup-failed", nhcName)
+	nhc.SetName(nmoparams.NHCLeaseCRName)
+	if !deleteObjectBestEffort(cleanupCtx, nhc, "NodeHealthCheck "+nmoparams.NHCLeaseCRName) {
+		AddReportEntry("lease-interop-nhc-cleanup-failed", nmoparams.NHCLeaseCRName)
 	}
 
 	By(fmt.Sprintf("Cleanup: deleting NodeMaintenance CR %s if it still exists", nmName))

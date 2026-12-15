@@ -870,14 +870,21 @@ func logNodeReadyCondition(ctx context.Context, nodeName string) {
 
 // stopKubeletForRemediation stops kubelet on the target node through SSH.
 // SSH remains available when kubelet is stopped, unlike an oc debug pod.
+// Retried on a NodeNotReadyTimeout budget: the SSH bastion on Prow AWS has
+// transient unavailability windows that outlast StopKubeletSSH's two-attempt
+// budget, and the flow waits that long for the node to turn NotReady anyway.
 func stopKubeletForRemediation(ctx context.Context, nodeName string) error {
-	return helpers.StopKubeletSSH(ctx, APIClient, nodeName, farparams.SSHTimeout)
+	return helpers.StopKubeletSSHWithRetry(
+		ctx, APIClient, nodeName, farparams.NodeNotReadyTimeout, GinkgoWriter.Printf)
 }
 
 // startKubeletAfterRemediation starts kubelet on the target node through SSH.
-// Used as cleanup safety net after stopKubeletForRemediation.
+// Used as cleanup safety net after stopKubeletForRemediation; a failed restart
+// would leave the node NotReady for the rest of the suite, so it retries on a
+// NodeNotReadyTimeout budget the way the stop does.
 func startKubeletAfterRemediation(ctx context.Context, nodeName string) {
-	err := helpers.StartKubeletSSH(ctx, APIClient, nodeName, farparams.SSHTimeout)
+	err := helpers.StartKubeletSSHWithRetry(
+		ctx, APIClient, nodeName, farparams.NodeNotReadyTimeout, GinkgoWriter.Printf)
 	if err != nil {
 		message := fmt.Sprintf("startKubeletAfterRemediation(%s): %v", nodeName, err)
 		GinkgoWriter.Printf("WARNING: %s\n", message)

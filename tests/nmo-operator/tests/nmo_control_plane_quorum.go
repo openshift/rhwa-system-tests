@@ -48,46 +48,7 @@ var _ = Describe(
 			Expect(err).ToNot(HaveOccurred(), "Failed to get NMO deployment")
 			Expect(nmoDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
 				"NMO deployment is not Ready")
-
-			By("Skipping on topologies that cannot exercise an etcd quorum")
-
-			infraConfig, infraErr := infrastructure.Pull(APIClient)
-			Expect(infraErr).ToNot(HaveOccurred(), "Failed to pull infrastructure configuration")
-
-			if infraConfig.Object.Status.ControlPlaneTopology == configv1.SingleReplicaTopologyMode {
-				Skip("Control-plane quorum test requires a multi-node control plane (SNO detected)")
-			}
-
-			controlPlaneCount, err := helpers.CountControlPlaneNodes(ctx, APIClient)
-			Expect(err).ToNot(HaveOccurred(), "Failed to count control-plane nodes")
-
-			if controlPlaneCount < nmoparams.MinControlPlaneNodesForQuorum {
-				Skip(fmt.Sprintf(
-					"Control-plane quorum test requires at least %d control-plane nodes, found %d",
-					nmoparams.MinControlPlaneNodesForQuorum, controlPlaneCount))
-			}
-
-			By("Skipping unless etcd exposes a single PDB tolerating exactly one disruption")
-
-			// The webhook can only assess quorum when openshift-etcd holds exactly one
-			// PDB; treat "cannot assess" (missing/multiple PDB, or read error) as a Skip
-			// rather than a failure, matching the webhook's own guard.
-			pdb, pdbErr := getEtcdQuorumPDB(ctx)
-			if pdbErr != nil {
-				Skip(fmt.Sprintf("Cannot assess etcd quorum, skipping: %v", pdbErr))
-			}
-
-			if pdb.Status.DisruptionsAllowed != nmoparams.ExpectedQuorumDisruptions {
-				Skip(fmt.Sprintf(
-					"Control-plane quorum test requires an etcd PDB that tolerates exactly %d disruption, found DisruptionsAllowed=%d",
-					nmoparams.ExpectedQuorumDisruptions, pdb.Status.DisruptionsAllowed))
-			}
-
-			By("Verifying the NodeMaintenance validating webhook is installed")
-			// Refuse to run a destructive control-plane test if the admission webhook
-			// (the component under test, and the guard preventing a second control-plane drain)
-			// is absent -- otherwise a second maintenance could be admitted and disrupt etcd.
-			assertNodeMaintenanceWebhookPresent(ctx)
+			skipUnlessControlPlaneMaintenanceSafe(ctx)
 		})
 
 		It("Rejects a second control-plane NodeMaintenance that would violate etcd quorum",
@@ -238,6 +199,59 @@ var _ = Describe(
 					"second control-plane node status was never read successfully")
 			})
 	})
+
+// skipUnlessControlPlaneMaintenanceSafe skips topologies that cannot spare a
+// control-plane node and verifies the safety net that must be in place before a master
+// is put under maintenance: a multi-node control plane with at least
+// MinControlPlaneNodesForQuorum members, an assessable etcd quorum that still
+// tolerates exactly one disruption, and the NodeMaintenance admission webhook. A
+// cluster state that cannot safely spare a master is a deterministic Skip; an API
+// failure while reading that state fails the spec instead, so a transient error can
+// never silently skip a destructive control-plane test.
+func skipUnlessControlPlaneMaintenanceSafe(ctx context.Context) {
+	GinkgoHelper()
+	By("Skipping on single-replica control-plane topologies")
+	infraConfig, infraErr := infrastructure.Pull(APIClient)
+	Expect(infraErr).ToNot(HaveOccurred(), "Failed to pull infrastructure configuration")
+	if infraConfig.Object.Status.ControlPlaneTopology == configv1.SingleReplicaTopologyMode {
+		Skip("Control-plane maintenance test requires a multi-node control plane (SNO detected)")
+	}
+
+	By("Requiring a minimum number of control-plane nodes")
+	controlPlaneCount, err := helpers.CountControlPlaneNodes(ctx, APIClient)
+	Expect(err).ToNot(HaveOccurred(), "Failed to count control-plane nodes")
+	if controlPlaneCount < nmoparams.MinControlPlaneNodesForQuorum {
+		Skip(fmt.Sprintf(
+			"Control-plane maintenance test requires at least %d control-plane nodes, found %d",
+			nmoparams.MinControlPlaneNodesForQuorum, controlPlaneCount))
+	}
+
+	By("Checking the etcd quorum PodDisruptionBudget")
+	// The NodeMaintenance admission webhook can only assess etcd quorum when
+	// openshift-etcd holds exactly one PDB. A cluster without exactly one PDB is a
+	// deterministic Skip; an API failure while listing is not -- it fails the spec
+	// rather than silently skipping a destructive control-plane test.
+	pdbList := &policyv1.PodDisruptionBudgetList{}
+	Expect(APIClient.List(ctx, pdbList, client.InNamespace(nmoparams.EtcdNamespace))).To(Succeed(),
+		"Failed to list PodDisruptionBudgets in %s", nmoparams.EtcdNamespace)
+	if len(pdbList.Items) != 1 {
+		Skip(fmt.Sprintf(
+			"Cannot assess etcd quorum: expected exactly one PodDisruptionBudget in %s, found %d",
+			nmoparams.EtcdNamespace, len(pdbList.Items)))
+	}
+
+	if pdbList.Items[0].Status.DisruptionsAllowed != nmoparams.ExpectedQuorumDisruptions {
+		Skip(fmt.Sprintf(
+			"Control-plane maintenance test requires an etcd PDB that tolerates exactly %d disruption, "+
+				"found DisruptionsAllowed=%d",
+			nmoparams.ExpectedQuorumDisruptions, pdbList.Items[0].Status.DisruptionsAllowed))
+	}
+
+	By("Verifying the NodeMaintenance validating webhook is installed")
+	// Refuse to run a destructive control-plane test if the admission webhook
+	// (the guard preventing a quorum-threatening control-plane drain) is absent.
+	assertNodeMaintenanceWebhookPresent(ctx)
+}
 
 // getEtcdQuorumPDB returns the single etcd quorum PodDisruptionBudget in the
 // openshift-etcd namespace. It mirrors the NMO webhook, which lists PDBs in that
