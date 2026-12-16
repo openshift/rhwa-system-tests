@@ -181,12 +181,13 @@ All `It`/`DescribeTable` specs should be labelled using constants from `tests/in
 | Platform   | `platform:aws`, `platform:baremetal`, `platform:any`                                                               |
 | Topology   | `topology:control-plane`, `topology:minimal-worker`, `topology:zero-worker`                                        |
 
-Every **new** `It`/`DescribeTable` must include `labels.StabilityCandidate`. Do **not** put `stability:candidate` on specs that need a non-default workflow (`tier:upgrade`, `tier:upgrade-operator`, `tier:upgrade-cluster`, `tier:fresh-install`, `tier:interop`, disconnected-only paths, etc.) — those stabilize outside the candidate daily lane.
+Every **new** `It`/`DescribeTable` must include `labels.StabilityCandidate`. Do **not** put `stability:candidate` on specs that need a non-default workflow without a matching candidate lane (`tier:upgrade`, `tier:upgrade-operator`, `tier:upgrade-cluster`, `tier:fresh-install`, disconnected-only paths, etc.) — those stabilize outside the default candidate daily lane. `tier:interop` candidates are allowed and run in the dedicated interop candidate jobs.
 
 CI routing for `stability:candidate`:
-- **rhwa-system-tests presubmits** include candidates so a PR can validate new specs before merge (no extra candidate-only PR job).
-- **Stable periodics** (upstream/konflux/disconnected weeklies and non-candidate dailies) and **medik8s operator** jobs exclude them with `!stability:candidate`.
-- **Candidate dailies** select only `stability:candidate` for soak / promotion.
+- **Stable presubmits/periodics** and **medik8s operator** jobs exclude them with `!stability:candidate`.
+- **Exception:** jobs that select `tier:preview` (e.g. SBR block-per-node) leave candidates enabled.
+- **Optional candidate PR jobs** (`e2e-*-candidate-aws` in `5.0-upstream`, plus `e2e-interop-candidate-aws`) select `stability:candidate` so a PR can validate new specs via `/test`.
+- **Candidate dailies** (per-operator upstream + `e2e-interop-candidate-daily-aws`) select only `stability:candidate` for soak / promotion.
 
 ### Key Conventions
 
