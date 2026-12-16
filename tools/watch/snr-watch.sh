@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # Snapshot of everything an SNR remediation touches: node Ready/cordon/boot ID
-# /taints, any SelfNodeRemediation or NodeHealthCheck CR, the live
-# minPeersForRemediation, and the agent pods with their ages.
+# /taints, any SelfNodeRemediation or NodeHealthCheck CR in any namespace, their
+# related Warning events, the live minPeersForRemediation, and the agent pods
+# with their ages.
 #
 #   watch -n 5 -d tools/watch/snr-watch.sh   # Linux, or macOS with `brew install watch`
 #   tools/watch/snr-watch.sh --loop          # anywhere: self-refreshing, marks changes with *
@@ -100,6 +101,24 @@ nodes() {
 		'
 }
 
+# events surfaces SNR/NHC-related Warning events across all namespaces, such as
+# RemediationIgnoredWrongNamespace from the namespace-boundary controller spec.
+# Admission webhook *rejections* are never recorded here: the apiserver returns
+# the deny synchronously to the caller instead of emitting an Event, so a
+# rejected foreign-namespace create will not show up -- only what reaches the
+# controller does.
+events() {
+	oc get events -A --no-headers --sort-by=.lastTimestamp 2>/dev/null |
+		awk '
+			tolower($0) ~ /selfnoderemediation|nodehealthcheck|remediation/ { lines[++n] = $0 }
+			END {
+				if (n == 0) { print "  none"; exit }
+				start = (n > 10) ? n - 9 : 1
+				for (i = start; i <= n; i++) print "  " lines[i]
+			}
+		'
+}
+
 # pods indexes the trailing columns from NF rather than counting from the left:
 # `oc get pods -o wide` renders a recently restarted pod as "1 (5m ago)", three
 # whitespace-separated fields where normally there is one, which shifts every
@@ -126,13 +145,20 @@ snapshot() {
 	nodes
 
 	echo
-	echo "=== remediation CRs ==="
+	echo "=== remediation CRs (any namespace) ==="
+	# -A: namespace-boundary specs create SelfNodeRemediation CRs in generated
+	# namespaces outside openshift-workload-availability on purpose, so this
+	# must not be scoped to $NS.
 	crs="$(oc get selfnoderemediation,nodehealthcheck -A --no-headers 2>/dev/null)"
 	if [ -n "$crs" ]; then
 		printf '%s\n' "$crs" | awk 'NR <= 10 { print "  " $0 }'
 	else
 		echo "  none"
 	fi
+
+	echo
+	echo "=== remediation events (any namespace; webhook rejections are not Events, see comment) ==="
+	events
 
 	echo
 	echo "=== snrc ==="
