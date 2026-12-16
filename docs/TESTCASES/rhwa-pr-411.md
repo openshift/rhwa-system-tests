@@ -244,6 +244,37 @@ The target worker's `Ready`, cordon, boot ID and taint keys must not change.
 The `SelfNodeRemediation` CR should appear in the generated foreign namespace,
 but no reboot or remediation taint may follow it.
 
+For the admission spec, `snr-watch.sh` shows nothing by design: the webhook
+rejects the create synchronously, so no CR is persisted and no Event is
+emitted. The two live signals for that spec come from
+`tools/watch/medik8s-webhook-logs.sh`:
+
+```bash
+tools/watch/medik8s-webhook-logs.sh snr
+```
+
+It tails every pod behind the SNR controller-manager Deployment (the webhook
+Service load-balances across both replicas, so `oc logs deploy/...` can miss
+the one that handled the request) and the kube-apiserver audit log on **all
+control-plane nodes**, since the request can land on any master behind the API
+load balancer. The pod log shows the webhook invocation
+(`selfnoderemediation-resource validate create {"name": ...}`); the audit log
+is the only place the actual decision is recorded:
+
+```
+[audit/ip-10-0-2-62] 2026-12-16T19:41:54Z create snr-namespace-boundary-<suffix>/incorrect-node-name -> 403 Forbidden: admission webhook "vselfnoderemediation.kb.io" denied the request: SelfNodeRemediation "incorrect-node-name" is only allowed to be created in trusted namespaces: openshift-workload-availability, openshift-workload-availability* (got namespace "snr-namespace-boundary-<suffix>")
+```
+
+The `403 Forbidden` line with the trusted-namespaces message is the pass
+evidence for the admission spec, visible within one `--audit-interval` (5s by
+default) of the `Attempting to create a SelfNodeRemediation in the foreign
+namespace` step. For the controller spec, the same tool shows the CR being
+persisted (`create -> 201`) and `snr-watch.sh` shows the foreign-namespace CR
+in its `remediation CRs` block — the two tools together cover both sides of
+the boundary. The audit tailer needs `system:node-admins`-level access plus
+`curl`, `jq` and `openssl`; without them the tool degrades to pod logs only
+(`--no-audit` disables the audit half explicitly).
+
 ## 12. Implementation sketch
 
 Implemented in `tests/snr-operator/tests/namespace_boundary.go`.
@@ -260,5 +291,7 @@ then watches those invariants with `Consistently`.
 ## 13. Documentation to update
 
 - `tests/snr-operator/README.md` — add the two specs to the suite catalog.
-- `tools/watch/README.md` — no change; the existing `snr-watch.sh` is reused.
+- `tools/watch/README.md` — lists both `snr-watch.sh` (reused) and
+  `medik8s-webhook-logs.sh` (added for this test case: it is the only live
+  signal for the admission spec's webhook rejection).
 - `docs/README.md` — no change; this is an operator-specific test case.
