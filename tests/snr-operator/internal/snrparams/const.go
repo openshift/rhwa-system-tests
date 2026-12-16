@@ -142,6 +142,47 @@ const (
 	// take several minutes to delete due to webhook finalizer processing.
 	RemediationCRDeletionTimeout = 5 * time.Minute
 
+	// --- Namespace boundary (self-node-remediation trusted namespaces) constants ---.
+
+	// SNRForeignNamespaceErrMsgFormat is the PR #411 admission denial emitted
+	// when a SelfNodeRemediation CR is created outside the trusted namespaces.
+	// The trusted set is the operator namespace plus the
+	// openshift-workload-availability prefix.
+	SNRForeignNamespaceErrMsgFormat = "SelfNodeRemediation %q is only allowed to be created in trusted namespaces: " +
+		"%s, %s* (got namespace %q)"
+
+	// RemediationIgnoredWrongNamespaceReason is the Kubernetes event reason
+	// emitted by the SNR controller when it ignores a foreign-namespace CR.
+	RemediationIgnoredWrongNamespaceReason = "RemediationIgnoredWrongNamespace"
+
+	// SelfNodeRemediationTaintKey is the taint key SNR applies when it starts
+	// remediating a node through its own reboot strategy.
+	SelfNodeRemediationTaintKey = "remediation.medik8s.io/self-node-remediation"
+
+	// ValidatingWebhookName is the SNR admission webhook that guards
+	// SelfNodeRemediation create and update requests.
+	ValidatingWebhookName = "vselfnoderemediation.kb.io"
+
+	// NamespaceBoundaryMinWorkers is the minimum number of Ready worker nodes
+	// needed to safely run the destructive foreign-namespace CR test.
+	NamespaceBoundaryMinWorkers = 2
+
+	// NamespaceBoundaryEventTimeout bounds the wait for the controller's
+	// warning event on a foreign-namespace CR.
+	NamespaceBoundaryEventTimeout = 2 * time.Minute
+
+	// NamespaceBoundaryObservationWindow is how long the target worker must
+	// remain unremediated after the controller has acknowledged the foreign CR.
+	NamespaceBoundaryObservationWindow = 2 * time.Minute
+
+	// WebhookBypassLabelKey labels the generated namespace that the SNR
+	// validating webhook is temporarily scoped away from.
+	WebhookBypassLabelKey = "test.medik8s.io/snr-webhook-bypass"
+
+	// WebhookBypassLabelValue is the value carried by the generated namespace
+	// that the SNR validating webhook is temporarily scoped away from.
+	WebhookBypassLabelValue = "true"
+
 	// WorkloadPodReadyTimeout is how long to wait for a test workload pod
 	// to reach Running phase.
 	WorkloadPodReadyTimeout = 2 * time.Minute
