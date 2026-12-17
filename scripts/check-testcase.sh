@@ -117,10 +117,12 @@ check_metadata() {
     base=$(basename "${file}" .md)
 
     # Empty when the filename is malformed; the comparisons below are skipped
-    # rather than repeating a complaint already made about the name.
+    # rather than repeating a complaint already made about the name. The
+    # -<slug> suffix is the shared-ticket exception (see AGENTS.md); the
+    # ticket is the leading rhwa-<id> part either way.
     jira_number=""
-    if printf '%s' "${base}" | grep -Eq '^rhwa-[0-9]+$'; then
-        jira_number=$(printf '%s' "${base}" | sed -E 's/^rhwa-//')
+    if printf '%s' "${base}" | grep -Eq '^rhwa-[0-9]+(-[a-z0-9]+)*$'; then
+        jira_number=$(printf '%s' "${base}" | sed -E 's/^rhwa-([0-9]+).*/\1/')
     fi
 
     jira=$(meta_value "${file}" "Jira")
@@ -208,8 +210,8 @@ check_document() {
     file="$1"
     rel="${file#"${REPO_ROOT}"/}"
 
-    if ! printf '%s' "$(basename "${file}")" | grep -Eq '^rhwa-[0-9]+\.md$'; then
-        err "${rel}" "test case documents are named rhwa-<jira-id>.md, lowercase"
+    if ! printf '%s' "$(basename "${file}")" | grep -Eq '^rhwa-[0-9]+(-[a-z0-9]+)*\.md$'; then
+        err "${rel}" "test case documents are named rhwa-<jira-id>.md, lowercase (rhwa-<jira-id>-<slug>.md for the shared-ticket exception)"
     fi
 
     check_sections "${rel}"

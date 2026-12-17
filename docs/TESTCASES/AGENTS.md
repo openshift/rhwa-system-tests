@@ -31,6 +31,26 @@ merge. Fix the ticket rather than the check.
 Jira is the system of record for new tests; the optional Polarion row in
 section 1 exists only for tests ported from an old Polarion plan.
 
+### Exception: the shared namespace boundary ticket
+
+Pull requests whose title or description contains the words "namespace
+boundary test" (case-insensitive) may track every test case they add with the
+single shared ticket [RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453)
+instead of one ticket per test. The ticket itself still meets the table above;
+only the ticket is shared — each test still ships its own document, spec, and
+`tests/<operator>/README.md` entry in the same PR.
+
+Because several documents share one ticket, they cannot all be `rhwa-2453.md`.
+A document in this family is named `rhwa-2453-<slug>.md`, where `<slug>` is a
+short kebab-case name for the individual test. Scaffold it with
+`make new-testcase JIRA=RHWA-2453 SLUG=<slug>`. The Jira row in section 1
+still points at RHWA-2453, and `reportxml.ID` follows the usual rules above —
+the shared ticket's number for a new test, the legacy `OCP-xxxxx` number for
+a ported one.
+
+The CI checks cannot see a pull request's title, so the trigger phrase is
+enforced in review, not by `make check-testcase-jira`.
+
 ## What a test case is
 
 A test case is **two artifacts that ship in the same pull request**:

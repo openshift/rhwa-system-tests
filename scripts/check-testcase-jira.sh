@@ -168,7 +168,10 @@ for target in ${targets}; do
     case "${target}" in
     *.md)
         file="${target}"
-        key=$(basename "${target}" .md | tr '[:lower:]' '[:upper:]')
+        # rhwa-<id>.md, or rhwa-<id>-<slug>.md for the shared-ticket exception
+        # (see docs/TESTCASES/AGENTS.md): the ticket is the leading RHWA-<id>
+        # part either way.
+        key=$(basename "${target}" .md | tr '[:lower:]' '[:upper:]' | sed -E 's/^(RHWA-[0-9]+).*/\1/')
         ;;
     *)
         key=$(printf '%s' "${target}" | tr '[:lower:]' '[:upper:]')
