@@ -69,7 +69,7 @@ var _ = Describe("SNR Security - Namespace Boundary",
 		})
 
 		It("Verify the SNR webhook rejects a SelfNodeRemediation outside the operator namespace",
-			reportxml.ID("2442"),
+			reportxml.ID("2453"),
 			Label(
 				labels.TierAcceptance,
 				labels.DisruptionNonDestructive,
@@ -130,7 +130,7 @@ var _ = Describe("SNR Security - Namespace Boundary",
 			})
 
 		It("Verify the SNR controller ignores a foreign-namespace SelfNodeRemediation",
-			reportxml.ID("2442"),
+			reportxml.ID("2453"),
 			Label(
 				labels.TierResiliency,
 				labels.DisruptionNonDestructive,

@@ -350,13 +350,13 @@ concurrently -- both reboot and recover independently.
 - **Standalone**: `ginkgo --label-filter="snr" --focus="simultaneously" ./tests/snr-operator/...`
 - **Pass criteria**: Both nodes rebooted (boot IDs changed), creation timestamps unchanged (not deleted/recreated), both recovered to Ready state
 
-### 22. Verify SNR Honors SelfNodeRemediation CRs Only in the Operator Namespace ([RHWA-2442](https://redhat.atlassian.net/browse/RHWA-2442))
+### 22. Verify SNR Honors SelfNodeRemediation CRs Only in the Operator Namespace ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
 
 Covers the namespace authorization boundary from self-node-remediation. Two specs prove the two enforcement layers that matter end to end:
 the validating webhook rejects a foreign-namespace create, and the controller
 ignores a foreign-namespace CR that reaches storage while admission is
 temporarily scoped away from one generated test namespace. Full specification:
-[docs/TESTCASES/rhwa-2442.md](../../docs/TESTCASES/rhwa-2442.md).
+[docs/TESTCASES/rhwa-2453.md](../../docs/TESTCASES/rhwa-2453.md).
 
 - **Operators**: SNR candidate build containing self-node-remediation PR #409
 - **Cluster**: Any topology for both specs; neither targets a real node
