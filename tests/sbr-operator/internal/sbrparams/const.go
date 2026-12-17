@@ -709,6 +709,58 @@ const (
 	// on it. Both sides of the comparison are device-written timestamps, so a slow read of the
 	// device cannot inflate it.
 	BlockHeartbeatStallQuietPeriod = 3 * DefaultHeartbeatInterval
+
+	// --- Namespace boundary (trusted namespaces, storage-based-remediation PR #235) constants ---.
+
+	// DefaultTrustedNamespacePrefix is the platform namespace prefix trusted in
+	// addition to the operator's own namespace by the boundary adopted in
+	// storage-based-remediation PR #235 (medik8s/common pkg/boundary default).
+	// A prefix P trusts the namespace P itself and every P-* namespace.
+	DefaultTrustedNamespacePrefix = "openshift-workload-availability"
+
+	// SBRForeignNamespaceErrMsgCore is the rendering-independent core of the
+	// admission denial emitted when a StorageBasedRemediation CR is created
+	// outside the trusted namespaces. The exact rendering of the trusted set
+	// changed within medik8s/common PR #41's review lifetime (the prefix used
+	// to render as "P*", now as "P, P-*"), so the specs assert only this core,
+	// the rejected namespace and the denying webhook - never the full
+	// trusted-set rendering.
+	SBRForeignNamespaceErrMsgCore = "is only allowed to be created in trusted namespaces"
+
+	// SBRForeignNamespaceErrMsgRejectedFormat is the rendering-independent
+	// tail of the boundary denial, naming the rejected namespace.
+	SBRForeignNamespaceErrMsgRejectedFormat = "(got namespace %q)"
+
+	// IgnoredUntrustedNamespaceReason is the Kubernetes event reason emitted by
+	// the boundary Gate when the SBR controller ignores a foreign-namespace CR.
+	IgnoredUntrustedNamespaceReason = "IgnoredUntrustedNamespace"
+
+	// ValidatingWebhookName is the SBR remediation admission webhook that
+	// guards StorageBasedRemediation create and update requests. It ships with
+	// failurePolicy=Ignore: the controller-side Gate is the enforcement of
+	// record, the webhook is fast feedback only.
+	ValidatingWebhookName = "vstoragebasedremediation.kb.io"
+
+	// SBRBoundaryFakeNodeName is the fake node name used by both boundary
+	// specs. It must never match a real cluster node: on a fixed build the
+	// creates it names are ignored or rejected, and on a pre-fix build the
+	// controller can only reach a NodeNotFound error - a safe assertion
+	// failure, because no node or agent by that name exists to remediate.
+	SBRBoundaryFakeNodeName = "sbr-boundary-fake-node"
+
+	// NamespaceBoundaryEventTimeout bounds the wait for the controller's
+	// IgnoredUntrustedNamespace warning event on a foreign-namespace CR.
+	NamespaceBoundaryEventTimeout = 2 * time.Minute
+
+	// NamespaceBoundaryObservationWindow is how long the foreign-namespace CR
+	// must stay untouched after the controller has acknowledged ignoring it.
+	NamespaceBoundaryObservationWindow = 2 * time.Minute
+
+	// NamespaceBoundaryRejectionCheckWindow bounds the not-persisted check
+	// after an admission denial. A webhook denial is synchronous - the CR
+	// never reaches etcd - so the window only needs to outlast a delayed
+	// cache update, not a whole remediation cycle.
+	NamespaceBoundaryRejectionCheckWindow = 30 * time.Second
 )
 
 // AgentProbeForbiddenSubstrings are the fragments of a host process-table scan that must never

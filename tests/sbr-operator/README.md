@@ -758,3 +758,24 @@ tools/watch/sbr-watch.sh --loop -n 5
 
 Run one disruptive case at a time. These draft cases require the proposed SBR feature and do not claim a passing live run.
 Version upgrades, power loss, journal contents, workload recovery, and reboot mechanism attribution remain outside scope.
+
+### 26. Verify SBR Honors StorageBasedRemediation CRs Only in Trusted Namespaces ([storage-based-remediation PR #235](https://github.com/medik8s/storage-based-remediation/pull/235))
+
+Covers the trusted-namespace security boundary from storage-based-remediation
+(CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege
+escalation). Two specs prove the two enforcement layers end to end: the
+remediation validating webhook rejects a foreign-namespace create, and the
+controller-side Gate ignores a foreign-namespace CR that reaches storage while
+admission is temporarily scoped away from one generated test namespace. Both
+are nondestructive by construction: every CR targets the fake node
+`sbr-boundary-fake-node`, which the specs verify does not exist, so a pre-fix
+build can only fail assertions — never remediate anything. Full
+specification: [docs/TESTCASES/rhwa-2350.md](../../docs/TESTCASES/rhwa-2350.md).
+
+- **Operators**: SBR candidate build containing storage-based-remediation PR #235
+- **Cluster**: Any topology; neither spec targets a real node or needs storage
+- **Environment**: Connected or disconnected; no NHC, SSH or storage needed
+- **Destructive**: No — a pre-fix build that honors the foreign CR can only reach a `NodeNotFound` error on the fake node
+- **Watching it**: `tools/watch/sbr-watch.sh --loop` shows the foreign-namespace CR in its all-namespace requests block; `tools/watch/medik8s-webhook-logs.sh sbr` shows the admission 403 in the audit log and the bypassed create -> 201 -- see [tools/watch](../../tools/watch/README.md)
+- **Standalone**: `ginkgo --label-filter="operator:sbr && stability:candidate" --focus="SBR Security - Namespace Boundary" ./tests/sbr-operator/...`
+- **Pass criteria**: A foreign-namespace create is rejected by `vstoragebasedremediation.kb.io` with the boundary message (asserted through rendering-independent substrings) and is never persisted; a foreign-namespace CR that bypasses the webhook emits `IgnoredUntrustedNamespace` and never gains a finalizer or status conditions; cleanup removes the CR and generated namespace and restores the webhook selector
