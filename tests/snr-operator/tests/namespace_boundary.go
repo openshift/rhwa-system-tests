@@ -62,7 +62,7 @@ var _ = Describe("SNR Security - Namespace Boundary",
 		})
 
 		It("Verify the SNR webhook rejects a SelfNodeRemediation outside the operator namespace",
-			reportxml.ID("409"),
+			reportxml.ID("2442"),
 			Label(
 				labels.TierAcceptance,
 				labels.DisruptionNonDestructive,
@@ -102,6 +102,9 @@ var _ = Describe("SNR Security - Namespace Boundary",
 				Expect(createErr).To(HaveOccurred(),
 					"Creating a SelfNodeRemediation outside %q must be rejected",
 					medik8sparams.OperatorNs)
+				GinkgoWriter.Printf(
+					"API server blocked SelfNodeRemediation %s/%s through admission webhook %q: %v\n",
+					namespace.Name, snrparams.SNRTestNodeName, snrparams.ValidatingWebhookName, createErr)
 				Expect(createErr.Error()).To(ContainSubstring(expectedErr),
 					"The admission error must name the trusted namespaces and the rejected namespace")
 
@@ -120,7 +123,7 @@ var _ = Describe("SNR Security - Namespace Boundary",
 			})
 
 		It("Verify the SNR controller ignores a foreign-namespace SelfNodeRemediation",
-			reportxml.ID("409"),
+			reportxml.ID("2442"),
 			Label(
 				labels.TierResiliency,
 				labels.DisruptionDestructive,
@@ -172,7 +175,9 @@ var _ = Describe("SNR Security - Namespace Boundary",
 				Expect(bypassErr).ToNot(HaveOccurred(),
 					"Failed to scope the SNR webhook away from namespace %q", namespace.Name)
 				DeferCleanup(func() {
-					Expect(restoreSNRWebhookNamespaceSelector(ctx, webhookState)).To(Succeed(),
+					Eventually(func() error {
+						return restoreSNRWebhookNamespaceSelector(ctx, webhookState)
+					}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 						"SNR webhook namespace selector must be restored")
 				})
 

@@ -144,7 +144,7 @@ const (
 
 	// --- Namespace boundary (self-node-remediation trusted namespaces) constants ---.
 
-	// SNRForeignNamespaceErrMsgFormat is the PR #411 admission denial emitted
+	// SNRForeignNamespaceErrMsgFormat is the admission denial emitted
 	// when a SelfNodeRemediation CR is created outside the trusted namespaces.
 	// The trusted set is the operator namespace plus the
 	// openshift-workload-availability prefix.
@@ -152,8 +152,9 @@ const (
 		"%s, %s* (got namespace %q)"
 
 	// RemediationIgnoredWrongNamespaceReason is the Kubernetes event reason
-	// emitted by the SNR controller when it ignores a foreign-namespace CR.
-	RemediationIgnoredWrongNamespaceReason = "RemediationIgnoredWrongNamespace"
+	// emitted by the trusted-namespace gate when it ignores a
+	// foreign-namespace CR.
+	RemediationIgnoredWrongNamespaceReason = "IgnoredUntrustedNamespace"
 
 	// SelfNodeRemediationTaintKey is the taint key SNR applies when it starts
 	// remediating a node through its own reboot strategy.

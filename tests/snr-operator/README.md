@@ -350,13 +350,13 @@ concurrently -- both reboot and recover independently.
 - **Standalone**: `ginkgo --label-filter="snr" --focus="simultaneously" ./tests/snr-operator/...`
 - **Pass criteria**: Both nodes rebooted (boot IDs changed), creation timestamps unchanged (not deleted/recreated), both recovered to Ready state
 
-### 22. Verify SNR Honors SelfNodeRemediation CRs Only in the Operator Namespace ([self-node-remediation PR #411](https://github.com/medik8s/self-node-remediation/pull/411))
+### 22. Verify SNR Honors SelfNodeRemediation CRs Only in the Operator Namespace ([RHWA-2442](https://redhat.atlassian.net/browse/RHWA-2442))
 
 Covers the namespace authorization boundary from self-node-remediation. Two specs prove the two enforcement layers that matter end to end:
 the validating webhook rejects a foreign-namespace create, and the controller
 ignores a foreign-namespace CR that reaches storage while admission is
 temporarily scoped away from one generated test namespace. Full specification:
-[docs/TESTCASES/rhwa-pr-411.md](../../docs/TESTCASES/rhwa-pr-409.md).
+[docs/TESTCASES/rhwa-2442.md](../../docs/TESTCASES/rhwa-2442.md).
 
 - **Operators**: SNR candidate build containing self-node-remediation PR #409
 - **Cluster**: Any topology for the admission spec; ≥ 2 Ready workers for the controller spec
@@ -364,7 +364,7 @@ temporarily scoped away from one generated test namespace. Full specification:
 - **Destructive**: The controller spec may reboot the target worker on a pre-fix build
 - **Watching it**: `tools/watch/snr-watch.sh --loop` shows node Ready/cordon/boot ID/taints, remediation CRs, the live `minPeersForRemediation` and the agent pods -- see [tools/watch](../../tools/watch/README.md)
 - **Standalone**: `ginkgo --label-filter="operator:snr && tier:resiliency" --focus="foreign-namespace SelfNodeRemediation" ./tests/snr-operator/...`
-- **Pass criteria**: A foreign-namespace create is rejected with the exact namespace-boundary message and is never persisted; a foreign-namespace CR that bypasses the webhook emits `RemediationIgnoredWrongNamespace`, leaves the target worker Ready with an unchanged boot ID and creation timestamp, applies neither remediation taint, and gains no finalizer or status conditions; cleanup removes the CR and generated namespace and restores the webhook selector
+- **Pass criteria**: A foreign-namespace create is rejected with the exact namespace-boundary message and is never persisted; a foreign-namespace CR that bypasses the webhook emits `IgnoredUntrustedNamespace`, leaves the target worker Ready with an unchanged boot ID and creation timestamp, applies neither remediation taint, and gains no finalizer or status conditions; cleanup removes the CR and generated namespace and restores the webhook selector
 
 ### 20. Verify an Isolated SNR Agent Honours the Configured minPeersForRemediation ([RHWA-1972](https://redhat.atlassian.net/browse/RHWA-1972))
 
