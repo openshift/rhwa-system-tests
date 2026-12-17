@@ -164,16 +164,12 @@ const (
 	// SelfNodeRemediation create and update requests.
 	ValidatingWebhookName = "vselfnoderemediation.kb.io"
 
-	// NamespaceBoundaryMinWorkers is the minimum number of Ready worker nodes
-	// needed to safely run the destructive foreign-namespace CR test.
-	NamespaceBoundaryMinWorkers = 2
-
 	// NamespaceBoundaryEventTimeout bounds the wait for the controller's
 	// warning event on a foreign-namespace CR.
 	NamespaceBoundaryEventTimeout = 2 * time.Minute
 
-	// NamespaceBoundaryObservationWindow is how long the target worker must
-	// remain unremediated after the controller has acknowledged the foreign CR.
+	// NamespaceBoundaryObservationWindow is how long the foreign-namespace CR
+	// must stay untouched after the controller has acknowledged ignoring it.
 	NamespaceBoundaryObservationWindow = 2 * time.Minute
 
 	// WebhookBypassLabelKey labels the generated namespace that the SNR

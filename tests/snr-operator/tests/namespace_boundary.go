@@ -4,7 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -24,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 // snrWebhookState captures the validating-webhook configuration and the
@@ -126,40 +133,27 @@ var _ = Describe("SNR Security - Namespace Boundary",
 			reportxml.ID("2442"),
 			Label(
 				labels.TierResiliency,
-				labels.DisruptionDestructive,
+				labels.DisruptionNonDestructive,
 				labels.PlatformAny,
 				labels.FrequencyNightly,
 				labels.ComponentController,
 				labels.StabilityCandidate,
 			),
 			func() {
-				By("Verifying the cluster has enough Ready worker nodes")
+				// The CR targets the fake node snrparams.SNRTestNodeName, never a
+				// real one: the trusted-namespace gate runs before the reconciler
+				// ever looks the node up, so the ignore is observable through the
+				// warning event and the CR staying untouched. A pre-fix build that
+				// honors the CR instead adds a finalizer and NodeNotFound status
+				// conditions -- a safe assertion failure, because no agent or node
+				// named snrparams.SNRTestNodeName exists to remediate.
+				By("Verifying the fake target node name does not belong to a real cluster node")
 
-				readyWorkerCount, countErr := helpers.CountReadyWorkerNodes(ctx, APIClient)
-				Expect(countErr).ToNot(HaveOccurred(), "Failed to count Ready worker nodes")
-				if readyWorkerCount < snrparams.NamespaceBoundaryMinWorkers {
-					Skip(fmt.Sprintf(
-						"namespace-boundary controller test needs at least %d Ready worker nodes, found %d",
-						snrparams.NamespaceBoundaryMinWorkers, readyWorkerCount))
-				}
-
-				By("Selecting a Ready worker node without SNR remediation taints")
-
-				targetNode, selectErr := helpers.SelectWorkerNode(ctx, APIClient)
-				Expect(selectErr).ToNot(HaveOccurred(), "Failed to select the worker node under test")
-				Expect(helpers.IsNodeReady(targetNode)).To(BeTrue(),
-					"Target worker %q must be Ready before the test starts", targetNode.Name)
-
-				By("Pre-cleaning any stale SelfNodeRemediation for the target worker")
-
-				cleanupSNRCR(targetNode.Name)
-				Expect(nodeHasSNRRemediationTaint(targetNode)).To(BeFalse(),
-					"Target worker %q must not carry an SNR remediation taint before the test starts",
-					targetNode.Name)
-				originalBootID, bootErr := helpers.GetNodeBootIDFromAPI(ctx, APIClient, targetNode.Name)
-				Expect(bootErr).ToNot(HaveOccurred(),
-					"Must read the boot ID from worker %q", targetNode.Name)
-				originalCreationTimestamp := targetNode.CreationTimestamp
+				node := &corev1.Node{}
+				nodeErr := APIClient.Get(ctx, client.ObjectKey{Name: snrparams.SNRTestNodeName}, node)
+				Expect(k8serrors.IsNotFound(nodeErr)).To(BeTrue(),
+					"Node %q must not exist in the cluster; otherwise the controller test could reboot it",
+					snrparams.SNRTestNodeName)
 
 				By("Creating a foreign namespace that bypasses the SNR webhook")
 
@@ -181,46 +175,53 @@ var _ = Describe("SNR Security - Namespace Boundary",
 						"SNR webhook namespace selector must be restored")
 				})
 
-				By("Creating a foreign-namespace SelfNodeRemediation for the target worker")
+				By("Creating a foreign-namespace SelfNodeRemediation for the fake node")
 
 				foreignCR := buildSNRCRInNamespace(
-					"SelfNodeRemediation", targetNode.Name, nil, namespace.Name)
+					"SelfNodeRemediation", snrparams.SNRTestNodeName, nil, namespace.Name)
+				createdTime := metav1.Now()
 				Expect(APIClient.Create(ctx, foreignCR)).To(Succeed(),
 					"Failed to create the foreign-namespace SelfNodeRemediation for node %q",
-					targetNode.Name)
+					snrparams.SNRTestNodeName)
+				printSNRCRYaml(ctx, "Created foreign-namespace SelfNodeRemediation",
+					snrparams.SNRTestNodeName, namespace.Name)
 
+				// DeferCleanup runs LIFO, so these are registered in reverse
+				// execution order: the log dump and the CR dump run before the
+				// delete and capture the evidence -- how the controller reacted,
+				// and the CR's final state. That is what distinguishes an ignored
+				// CR (untouched, no gate log) from one a pre-fix controller
+				// processed (finalizer, NodeNotFound conditions).
 				DeferCleanup(func() {
 					By("DeferCleanup: deleting the foreign-namespace SelfNodeRemediation")
 					deleteForeignNamespaceSNRCR(ctx, foreignCR)
-
-					By("DeferCleanup: waiting for the target worker to become Ready")
-					if readyErr := helpers.WaitForNodeReady(
-						ctx, APIClient, targetNode.Name,
-						snrparams.DefaultPollInterval, snrparams.NodeReadyTimeout,
-						GinkgoWriter.Printf,
-					); readyErr != nil {
-						GinkgoWriter.Printf(
-							"WARNING: worker %s did not become Ready within %s: %v\n",
-							targetNode.Name, snrparams.NodeReadyTimeout, readyErr)
-						AddReportEntry("namespace-boundary-recovery-failed",
-							fmt.Sprintf("worker %s did not recover: %v", targetNode.Name, readyErr))
-					}
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: dumping the live foreign-namespace SelfNodeRemediation")
+					printSNRCRYaml(ctx, "Live foreign-namespace SelfNodeRemediation at teardown",
+						snrparams.SNRTestNodeName, namespace.Name)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: dumping the SNR controller logs that mention the foreign CR")
+					printSNRControllerLogs(ctx, &createdTime, snrparams.SNRTestNodeName)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: taking an snr-watch.sh cluster snapshot")
+					printSNRWatchSnapshot(ctx)
 				})
 
 				By("Waiting for the controller to report that the foreign CR is ignored")
 
 				Eventually(func() error {
-					if err := verifyForeignSNRIsNotRemediated(
-						ctx, targetNode.Name, namespace.Name, originalBootID,
-						originalCreationTimestamp,
-					); err != nil {
+					if err := verifyForeignSNRIsIgnored(
+						ctx, snrparams.SNRTestNodeName, namespace.Name); err != nil {
 						return err
 					}
 
 					events, listErr := helpers.ListEventsForObject(ctx, EventsClient,
 						helpers.InvolvedObjectRef{
 							Kind:      "SelfNodeRemediation",
-							Name:      targetNode.Name,
+							Name:      snrparams.SNRTestNodeName,
 							Namespace: namespace.Name,
 							UID:       string(foreignCR.GetUID()),
 						})
@@ -238,20 +239,18 @@ var _ = Describe("SNR Security - Namespace Boundary",
 
 					return fmt.Errorf(
 						"waiting for %s warning event on SelfNodeRemediation %s/%s",
-						snrparams.RemediationIgnoredWrongNamespaceReason, namespace.Name, targetNode.Name)
+						snrparams.RemediationIgnoredWrongNamespaceReason,
+						namespace.Name, snrparams.SNRTestNodeName)
 				}, snrparams.NamespaceBoundaryEventTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 					"The SNR controller must positively acknowledge that it ignores a foreign-namespace CR")
 
-				By("Verifying the target worker is not remediated")
+				By("Verifying the foreign CR is never processed")
 
 				Consistently(func() error {
-					return verifyForeignSNRIsNotRemediated(
-						ctx, targetNode.Name, namespace.Name, originalBootID,
-						originalCreationTimestamp,
-					)
+					return verifyForeignSNRIsIgnored(
+						ctx, snrparams.SNRTestNodeName, namespace.Name)
 				}, snrparams.NamespaceBoundaryObservationWindow, snrparams.DefaultPollInterval).Should(Succeed(),
-					"Worker %q must not be remediated by a foreign-namespace SelfNodeRemediation",
-					targetNode.Name)
+					"The SNR controller must never process a foreign-namespace SelfNodeRemediation")
 			})
 	})
 
@@ -296,79 +295,36 @@ func deleteNamespaceBoundaryNamespace(
 	return nil
 }
 
-// nodeHasSNRRemediationTaint reports whether the node carries either taint SNR
-// can apply while remediating it.
-func nodeHasSNRRemediationTaint(node *corev1.Node) bool {
-	for _, taint := range node.Spec.Taints {
-		if taint.Key == snrparams.SelfNodeRemediationTaintKey ||
-			taint.Key == snrparams.OutOfServiceTaintKey {
-			return true
-		}
-	}
-
-	return false
-}
-
-// verifyForeignSNRIsNotRemediated checks every externally observable invariant
-// that distinguishes an ignored foreign-namespace CR from one that is honored.
-func verifyForeignSNRIsNotRemediated(
-	ctx context.Context,
-	nodeName, namespace, originalBootID string,
-	originalCreationTimestamp metav1.Time,
-) error {
-	node := &corev1.Node{}
-	if err := APIClient.Get(ctx, client.ObjectKey{Name: nodeName}, node); err != nil {
-		return fmt.Errorf("failed to get worker %q: %w", nodeName, err)
-	}
-
-	if !helpers.IsNodeReady(node) {
-		return fmt.Errorf("worker %q must remain Ready; a foreign-namespace CR must not remediate it", nodeName)
-	}
-
-	currentBootID, err := helpers.GetNodeBootIDFromAPI(ctx, APIClient, nodeName)
-	if err != nil {
-		return err
-	}
-
-	if currentBootID != originalBootID {
-		return fmt.Errorf("worker %q rebooted: boot ID %q -> %q; a foreign-namespace CR must not remediate it",
-			nodeName, originalBootID, currentBootID)
-	}
-
-	if !node.CreationTimestamp.Equal(&originalCreationTimestamp) {
-		return fmt.Errorf("worker %q was recreated: creation timestamp %q -> %q",
-			nodeName, originalCreationTimestamp, node.CreationTimestamp)
-	}
-
-	if nodeHasSNRRemediationTaint(node) {
-		return fmt.Errorf("worker %q carries an SNR remediation taint; a foreign-namespace CR must not remediate it",
-			nodeName)
-	}
-
+// verifyForeignSNRIsIgnored checks every externally observable invariant that
+// distinguishes an ignored foreign-namespace CR from one that reaches the real
+// reconciler: an honored CR gains a finalizer and status conditions (a
+// NodeNotFound error, since the CR targets a node that does not exist), while
+// an ignored one is never touched.
+func verifyForeignSNRIsIgnored(ctx context.Context, crName, namespace string) error {
 	liveCR := &unstructured.Unstructured{}
 	liveCR.SetGroupVersionKind(snrGVK)
 	if err := APIClient.Get(ctx, client.ObjectKey{
-		Name:      nodeName,
+		Name:      crName,
 		Namespace: namespace,
 	}, liveCR); err != nil {
 		return fmt.Errorf("failed to get foreign SelfNodeRemediation %s/%s: %w",
-			namespace, nodeName, err)
+			namespace, crName, err)
 	}
 
 	if finalizers := liveCR.GetFinalizers(); len(finalizers) > 0 {
 		return fmt.Errorf("foreign SelfNodeRemediation %s/%s must not gain finalizers, got %v",
-			namespace, nodeName, finalizers)
+			namespace, crName, finalizers)
 	}
 
 	conditions, _, err := unstructured.NestedSlice(liveCR.Object, "status", "conditions")
 	if err != nil {
 		return fmt.Errorf("failed to read status conditions from SelfNodeRemediation %s/%s: %w",
-			namespace, nodeName, err)
+			namespace, crName, err)
 	}
 
 	if len(conditions) > 0 {
 		return fmt.Errorf("foreign SelfNodeRemediation %s/%s must not gain status conditions, got %d",
-			namespace, nodeName, len(conditions))
+			namespace, crName, len(conditions))
 	}
 
 	return nil
@@ -473,6 +429,170 @@ func patchWebhookNamespaceSelector(
 	}
 
 	return nil
+}
+
+// printSNRCRYaml dumps the live foreign-namespace CR as YAML through
+// GinkgoWriter, so a failed run's output shows exactly what was created and
+// what the controller did -- or did not do -- to it: a pre-fix build that
+// processes the CR leaves a finalizer and NodeNotFound status conditions
+// visible right in the failure log. GinkgoWriter emits on failure (or with
+// -ginkgo.always-emit-ginkgo-writer), so a passing run stays quiet.
+func printSNRCRYaml(ctx context.Context, message, crName, namespace string) {
+	liveCR := &unstructured.Unstructured{}
+	liveCR.SetGroupVersionKind(snrGVK)
+	if err := APIClient.Get(ctx, client.ObjectKey{
+		Name:      crName,
+		Namespace: namespace,
+	}, liveCR); err != nil {
+		GinkgoWriter.Printf("%s: failed to get SelfNodeRemediation %s/%s: %v\n",
+			message, namespace, crName, err)
+
+		return
+	}
+
+	yamlBytes, err := yaml.Marshal(liveCR.Object)
+	if err != nil {
+		GinkgoWriter.Printf("%s: failed to marshal SelfNodeRemediation %s/%s: %v\n",
+			message, namespace, crName, err)
+
+		return
+	}
+
+	GinkgoWriter.Printf("%s:\n%s\n", message, string(yamlBytes))
+}
+
+// printSNRControllerLogs dumps the controller-manager pod-log lines that
+// mention the foreign CR, fetched from every replica behind the deployment and
+// bounded to the moment just before the CR was created. Only the leader
+// replica reconciles, but leadership can move mid-spec, so every replica is
+// checked and prefixed with its pod name. Like the CR YAML dump this goes to
+// GinkgoWriter: emitted on failure (or with -ginkgo.always-emit-ginkgo-writer),
+// quiet on pass. It is reporting evidence only -- the spec's assertions use
+// the event and the CR invariants, never these logs.
+func printSNRControllerLogs(ctx context.Context, createdTime *metav1.Time, crName string) {
+	snrDeployment, err := deployment.Pull(
+		APIClient, snrparams.OperatorDeploymentName, medik8sparams.OperatorNs)
+	if err != nil {
+		GinkgoWriter.Printf("controller logs: failed to pull the SNR deployment: %v\n", err)
+
+		return
+	}
+
+	podList := &corev1.PodList{}
+	if err := APIClient.List(ctx, podList,
+		client.InNamespace(medik8sparams.OperatorNs),
+		client.MatchingLabels(snrDeployment.Definition.Spec.Selector.MatchLabels),
+	); err != nil {
+		GinkgoWriter.Printf("controller logs: failed to list SNR controller pods: %v\n", err)
+
+		return
+	}
+
+	for podIdx := range podList.Items {
+		pod := &podList.Items[podIdx]
+		logs, logErr := APIClient.CoreV1Interface.Pods(medik8sparams.OperatorNs).GetLogs(
+			pod.Name, &corev1.PodLogOptions{SinceTime: createdTime}).DoRaw(ctx)
+		if logErr != nil {
+			GinkgoWriter.Printf("controller logs: failed to get logs from pod %s: %v\n",
+				pod.Name, logErr)
+
+			continue
+		}
+
+		matching := filterLinesMentioningCR(string(logs), crName)
+		if matching == "" {
+			GinkgoWriter.Printf(
+				"controller logs: pod %s has no lines mentioning %q or untrusted-namespace handling\n",
+				pod.Name, crName)
+
+			continue
+		}
+
+		GinkgoWriter.Printf("SNR controller-manager %s, lines mentioning %q:\n%s\n",
+			pod.Name, crName, matching)
+	}
+}
+
+// printSNRWatchSnapshot runs tools/watch/snr-watch.sh once and pipes its
+// cluster snapshot -- nodes, remediation CRs, the live
+// minPeersForRemediation and the agent pods -- into GinkgoWriter, so a failed
+// run's log carries the cluster view alongside the controller logs and the CR
+// YAML. The foreign-namespace CR is visible in the snapshot's remediation CRs
+// block before cleanup deletes it. The script is read-only and this is
+// reporting evidence only: the spec's assertions never read the snapshot.
+func printSNRWatchSnapshot(ctx context.Context) {
+	scriptPath := findSNRWatchScript()
+	if scriptPath == "" {
+		GinkgoWriter.Printf(
+			"snr-watch: tools/watch/snr-watch.sh not found; skipping the cluster snapshot\n")
+
+		return
+	}
+
+	watchCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	output, err := exec.CommandContext(watchCtx, scriptPath).CombinedOutput()
+	if err != nil {
+		GinkgoWriter.Printf("snr-watch: snapshot exited with %v; output follows:\n%s\n",
+			err, string(output))
+
+		return
+	}
+
+	GinkgoWriter.Printf("snr-watch.sh snapshot:\n%s\n", string(output))
+}
+
+// findSNRWatchScript locates tools/watch/snr-watch.sh relative to this source
+// file's compile-time location, falling back to walking up from the working
+// directory. Returns "" when the script is not present -- e.g. a compiled test
+// binary run without the source tree -- which the caller reports and skips.
+func findSNRWatchScript() string {
+	_, filename, _, _ := runtime.Caller(0)
+	sourceRelative := filepath.Join(
+		filepath.Dir(filename), "..", "..", "..", "tools", "watch", "snr-watch.sh")
+	if fileExists(sourceRelative) {
+		return sourceRelative
+	}
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+
+	for dir := cwd; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		candidate := filepath.Join(dir, "tools", "watch", "snr-watch.sh")
+		if fileExists(candidate) {
+			return candidate
+		}
+	}
+
+	return ""
+}
+
+// fileExists reports whether the path names an existing file.
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+
+	return err == nil
+}
+
+// filterLinesMentioningCR keeps log lines that name the CR or reference
+// untrusted-namespace handling, dropping the reconcile/operator noise around
+// them. A pre-fix build logs NodeNotFound processing errors naming the CR; a
+// fixed build's gate logs the ignore (or, if it only emits the event, the
+// filter says so by matching nothing).
+func filterLinesMentioningCR(logs, crName string) string {
+	var matching []string
+
+	for line := range strings.SplitSeq(logs, "\n") {
+		if strings.Contains(line, crName) ||
+			strings.Contains(strings.ToLower(line), "untrusted") {
+			matching = append(matching, line)
+		}
+	}
+
+	return strings.Join(matching, "\n")
 }
 
 // deleteForeignNamespaceSNRCR deletes the foreign-namespace CR and waits for it
