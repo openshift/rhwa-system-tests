@@ -103,7 +103,7 @@ var _ = Describe("SBR Security - Namespace Boundary",
 		})
 
 		It("Verify the SBR webhook rejects a StorageBasedRemediation outside the operator namespace",
-			reportxml.ID("2350"),
+			reportxml.ID("2453"),
 			Label(
 				labels.TierAcceptance,
 				labels.DisruptionNonDestructive,
@@ -173,7 +173,7 @@ var _ = Describe("SBR Security - Namespace Boundary",
 			})
 
 		It("Verify the SBR controller ignores a foreign-namespace StorageBasedRemediation",
-			reportxml.ID("2350"),
+			reportxml.ID("2453"),
 			Label(
 				labels.TierResiliency,
 				labels.DisruptionNonDestructive,
@@ -330,7 +330,7 @@ var _ = Describe("SBR Security - Namespace Boundary",
 			})
 
 		It("Verify the SBR controller ignores a foreign-namespace StorageBasedRemediationConfig",
-			reportxml.ID("2350"),
+			reportxml.ID("2453"),
 			Label(
 				labels.TierResiliency,
 				labels.DisruptionNonDestructive,
