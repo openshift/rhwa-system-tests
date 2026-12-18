@@ -4,7 +4,7 @@
 
 | Field                        | Value |
 | ---------------------------- | ----- |
-| Jira                         | [RHWA-2453](https://redhat.atlassian.com/browse/RHWA-2453) |
+| Jira                         | [RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453) |
 | `reportxml.ID`               | `2453` |
 | Polarion (legacy) — OPTIONAL | None |
 | Operators                    | SBR candidate build containing [storage-based-remediation PR #235](https://github.com/medik8s/storage-based-remediation/pull/235) |
@@ -119,9 +119,12 @@ start a workload pod or read the image.
    fast with the expected PR head).
 3. The fake node `sbr-boundary-fake-node` used by the specs does not exist in
    the cluster.
-4. Namespaces leaked from a previous hard-killed run
-   (`sbr-namespace-boundary-*`) are swept before the suite starts; a leaked
-   webhook-selector exclusion that names a swept namespace is thereby inert.
+4. Namespaces leaked from a previous hard-killed run are swept before the
+   suite starts. The sweep is label-scoped: only namespaces carrying the
+   suite label (`test.medik8s.io/sbr-namespace-boundary`) are deleted, so an
+   unrelated namespace that happens to share the name prefix is never
+   touched; a leaked webhook-selector exclusion that names a swept
+   namespace is thereby inert.
 5. A `ValidatingWebhookConfiguration` containing webhook
    `vstoragebasedremediation.kb.io` exists (OLM creates it from the CSV
    webhook definition; a pre-#235 build has no remediation webhook at all).
@@ -134,7 +137,7 @@ Shared setup (`BeforeAll`):
 | - | ---------------- | --------------- |
 | 1 | `Verifying the SBR controller-manager deployment is ready` | The SBR deployment is Ready |
 | 2 | `Verifying the deployed SBR build enforces the trusted-namespace boundary` | The deployment env contains `DEPLOYMENT_NAMESPACE` and the `vstoragebasedremediation.kb.io` webhook exists; otherwise `BeforeAll` fails with the expected PR head (#235, `5327f137`) |
-| 3 | `Sweeping leaked namespace-boundary namespaces from previous runs` | Any leftover `sbr-namespace-boundary-*` namespace is deleted and waited for |
+| 3 | `Sweeping leaked namespace-boundary namespaces from previous runs` | Any leftover namespace carrying the suite label is deleted and waited for; unrelated namespaces sharing the prefix are never touched |
 
 Spec 1 — `Verify the SBR webhook rejects a StorageBasedRemediation outside the operator namespace`:
 
@@ -294,7 +297,7 @@ The three `It` blocks share a `BeforeAll` that verifies the SBR deployment is
 Ready, guards the deployed build (the `DEPLOYMENT_NAMESPACE` env and the
 remediation webhook are boundary-build markers; the config webhook is
 deliberately optional — the OLM bundle serves only the remediation webhook
-through the CSV) and sweeps leaked `sbr-namespace-boundary-*` namespaces from
+through the CSV) and sweeps leaked suite-labeled namespaces from
 previous runs.
 
 The admission spec attempts to create a `StorageBasedRemediation` named after

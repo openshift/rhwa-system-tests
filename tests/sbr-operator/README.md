@@ -759,7 +759,7 @@ tools/watch/sbr-watch.sh --loop -n 5
 Run one disruptive case at a time. These draft cases require the proposed SBR feature and do not claim a passing live run.
 Version upgrades, power loss, journal contents, workload recovery, and reboot mechanism attribution remain outside scope.
 
-### 26. Verify SBR Honors StorageBasedRemediation CRs Only in Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.com/browse/RHWA-2453))
+### 26. Verify SBR Honors StorageBasedRemediation CRs Only in Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
 
 Covers the trusted-namespace security boundary from storage-based-remediation
 (CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege
