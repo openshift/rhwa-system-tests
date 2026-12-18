@@ -200,7 +200,7 @@ keeps the spec non-destructive.
 
 ## Namespace Boundary Tests
 
-### 12. Verify MDR Honors MachineDeletionRemediation CRs Only in Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.com/browse/RHWA-2453))
+### 12. Verify MDR Honors MachineDeletionRemediation CRs Only in Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
 
 Covers the trusted-namespace security boundary from machine-deletion-remediation
 (CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege

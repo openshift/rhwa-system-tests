@@ -4,7 +4,7 @@
 
 | Field                        | Value |
 | ---------------------------- | ----- |
-| Jira                         | [RHWA-2453](https://redhat.atlassian.com/browse/RHWA-2453) |
+| Jira                         | [RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453) |
 | `reportxml.ID`               | `2453` |
 | Polarion (legacy) — OPTIONAL | None |
 | Operators                    | MDR candidate build containing [machine-deletion-remediation PR #233](https://github.com/medik8s/machine-deletion-remediation/pull/233) |
