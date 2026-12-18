@@ -176,13 +176,14 @@ These are enforced in review and, where noted, by `make lint`.
   axis, and keep them consistent with section 4 of the document. Older specs
   predate this rule and do not all satisfy it; new ones must.
 - Every **new** spec must also carry `labels.StabilityCandidate` (`stability:candidate`).
-  rhwa-system-tests **presubmits** include candidates so PRs validate them before
-  merge. Stable periodics and medik8s operator jobs use `!stability:candidate`;
-  candidate dailies select only candidates for soak/promotion. When the test is
+  Stable presubmits/periodics and medik8s operator jobs use `!stability:candidate`.
+  Optional candidate PR jobs and candidate dailies (including interop candidate)
+  select only candidates for PR validation and soak/promotion. When the test is
   promoted, the label is removed. Do not add `StabilityCandidate` to specs that
-  require a non-default workflow (`tier:upgrade`, `tier:upgrade-operator`,
-  `tier:upgrade-cluster`, `tier:fresh-install`, `tier:interop`, disconnected-only
-  paths, and similar): those are outside the candidate daily lane.
+  require a non-default workflow without a matching candidate lane
+  (`tier:upgrade`, `tier:upgrade-operator`, `tier:upgrade-cluster`,
+  `tier:fresh-install`, disconnected-only paths, and similar). `tier:interop`
+  candidates are allowed and run in the interop candidate jobs.
 - Assertion messages state what *must* hold, naming the resource:
   `"Node %q must reach %s=True after CephFS port injection"`.
 - Gomega assertions live in test files only, never in `internal/` packages.
