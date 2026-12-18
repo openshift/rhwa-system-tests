@@ -146,6 +146,15 @@ reviewers can tell "not applicable" from "not considered".
   [`snr-watch.sh`](../../tools/watch/snr-watch.sh), which also marks what
   changed since the previous tick. Run it on both before merging; the failure
   mode is silent, wrong columns rather than an error.
+- **Every tool mention comes with an example invocation.** Never name a tool
+  and stop — always show the copy-pasteable command the runner types, with
+  the arguments this test actually uses, and one line on what its output adds
+  beyond the Ginkgo log. This applies to the `ginkgo` command in section 11
+  (including the flags that change what a passing run prints, such as
+  `--always-emit-ginkgo-writer`), to every `tools/watch` script the document
+  references wherever it references it, and to any repo script or make
+  target the steps rely on. A reader must be able to go from the document to
+  a running command without opening another file.
 - **Absolute dates and versions.** Pin operator versions (`SBR v0.3.0`), not
   "latest". Write dates as `2026-10-14`, not "last week".
 
@@ -226,4 +235,6 @@ the work item is gone or you cannot find it, write `None` and move on.
 - [ ] Section 11 documents a `tools/watch` command for following the run, and any
       new watch script is read-only, portable to Fedora and macOS, and listed in
       the `tools/watch` catalog
+- [ ] Every tool mentioned anywhere in the document carries a copy-pasteable
+      example invocation with the arguments this test uses
 - [ ] `make fmt && make lint && make test` pass
