@@ -117,10 +117,15 @@ var _ = Describe("MDR Security - Namespace Boundary",
 				// Invariant violations are terminal: status conditions on the
 				// CR mean a pre-fix controller processed it, and retrying the
 				// wait could let a later poll pass after the CR state
-				// changed. Only the missing acknowledgement is retryable.
+				// changed. Transient read failures carry no information
+				// about the CR's state and are returned for a retry instead.
 				Eventually(func() error {
-					if err := verifyForeignMDRIsIgnored(
-						ctx, mdrparams.MDRBoundaryFakeNodeName, namespace.Name); err != nil {
+					liveCR, getErr := getMDRBoundaryCR(
+						ctx, mdrparams.MDRBoundaryFakeNodeName, namespace.Name)
+					if getErr != nil {
+						return getErr
+					}
+					if err := assertMDRBoundaryCRUntouched(liveCR); err != nil {
 						Expect(err).ToNot(HaveOccurred(),
 							"A pre-fix build processed the foreign-namespace MachineDeletionRemediation")
 					}
@@ -237,6 +242,16 @@ var _ = Describe("MDR Security - Namespace Boundary",
 				// API operator. It is never deleted: it is a platform
 				// namespace.
 				ensureMDRBoundaryNamespace(ctx, mdrparams.MachineAPINamespace)
+
+				By("Removing a stale fixture CR from a previous hard-killed run")
+
+				// The machine-api spec uses a fixed namespace and CR name, so
+				// a run that dies between Create and DeferCleanup leaves the
+				// fixture behind - the sweep only covers generated
+				// namespaces. Delete a leftover so this run starts clean; the
+				// platform namespace itself is kept.
+				recoverMDRBoundaryFixture(ctx,
+					mdrparams.MDRBoundaryFakeNodeName, mdrparams.MachineAPINamespace)
 
 				By("Creating a MachineDeletionRemediation for the fake node in openshift-machine-api")
 
@@ -413,22 +428,34 @@ func sweepMDRBoundaryNamespaces(ctx context.Context) {
 	}
 }
 
-// verifyForeignMDRIsIgnored checks every externally observable invariant that
-// distinguishes an ignored foreign-namespace CR from one a pre-fix controller
-// processes: an honored CR gains status conditions (the Processing condition
-// is set before anything else in the reconcile), while an ignored one is
-// never touched. MDR holds no finalizers, so their absence is asserted for
-// completeness.
-func verifyForeignMDRIsIgnored(ctx context.Context, crName, namespace string) error {
+// getMDRBoundaryCR fetches the live boundary CR. Read errors are returned
+// for the caller to retry: a transient API failure carries no information
+// about the CR's state.
+func getMDRBoundaryCR(
+	ctx context.Context, crName, namespace string,
+) (*unstructured.Unstructured, error) {
 	liveCR := &unstructured.Unstructured{}
 	liveCR.SetGroupVersionKind(mdrGVK)
 	if err := APIClient.Get(ctx, client.ObjectKey{
 		Name:      crName,
 		Namespace: namespace,
 	}, liveCR); err != nil {
-		return fmt.Errorf("failed to get foreign MachineDeletionRemediation %s/%s: %w",
+		return nil, fmt.Errorf("failed to get MachineDeletionRemediation %s/%s: %w",
 			namespace, crName, err)
 	}
+
+	return liveCR, nil
+}
+
+// assertMDRBoundaryCRUntouched checks the invariants that distinguish an
+// ignored foreign-namespace CR from one a pre-fix controller processes: an
+// honored CR gains status conditions (the Processing condition is set before
+// anything else in the reconcile), while an ignored one is never touched. MDR
+// holds no finalizers, so their absence is asserted for completeness.
+// Violating invariants are terminal evidence - a pre-fix build processed the
+// CR - never a retryable state.
+func assertMDRBoundaryCRUntouched(liveCR *unstructured.Unstructured) error {
+	crName, namespace := liveCR.GetName(), liveCR.GetNamespace()
 
 	if finalizers := liveCR.GetFinalizers(); len(finalizers) > 0 {
 		return fmt.Errorf("foreign MachineDeletionRemediation %s/%s must not gain finalizers, got %v",
@@ -447,6 +474,19 @@ func verifyForeignMDRIsIgnored(ctx context.Context, crName, namespace string) er
 	}
 
 	return nil
+}
+
+// verifyForeignMDRIsIgnored composes the fetch and the untouched check for
+// the Consistently observation: any error - transient read failure or
+// invariant violation - fails the window, because a poll that cannot observe
+// the CR proves nothing.
+func verifyForeignMDRIsIgnored(ctx context.Context, crName, namespace string) error {
+	liveCR, err := getMDRBoundaryCR(ctx, crName, namespace)
+	if err != nil {
+		return err
+	}
+
+	return assertMDRBoundaryCRUntouched(liveCR)
 }
 
 // verifyMDRBoundaryHonored proves the CR passed the Gate and reached the
@@ -525,9 +565,38 @@ func verifyNoMDRBoundaryEvent(
 	return nil
 }
 
+// recoverMDRBoundaryFixture deletes a leftover boundary CR from a previous
+// run that was hard-killed before its DeferCleanup could run. Needed for the
+// fixed-namespace machine-api spec: its generated-namespace siblings cannot
+// collide across runs, but openshift-machine-api can carry the stale CR, and
+// the next run's create would fail with AlreadyExists. The namespace itself
+// is never deleted.
+func recoverMDRBoundaryFixture(ctx context.Context, crName, namespace string) {
+	stale := &unstructured.Unstructured{}
+	stale.SetGroupVersionKind(mdrGVK)
+	if err := APIClient.Get(ctx, client.ObjectKey{
+		Name:      crName,
+		Namespace: namespace,
+	}, stale); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return
+		}
+		Expect(err).ToNot(HaveOccurred(),
+			"failed to check for a stale fixture CR %s/%s", namespace, crName)
+
+		return
+	}
+
+	GinkgoWriter.Printf("Removing stale fixture CR %s/%s from a previous run\n", namespace, crName)
+	cleanupMDRBoundaryCR(ctx, stale)
+}
+
 // cleanupMDRBoundaryCR deletes the boundary CR and waits until it is gone.
 // MDR holds no finalizers on its CRs, so a plain delete completes without
-// finalizer stripping. Safe to call when the CR was never created or is
+// finalizer stripping. The delete is retried inside the wait loop, so a
+// transient API failure during cleanup cannot leave the CR behind - which
+// matters for the machine-api spec, whose platform namespace is never
+// deleted as a backstop. Safe to call when the CR was never created or is
 // already gone.
 func cleanupMDRBoundaryCR(ctx context.Context, resource *unstructured.Unstructured) {
 	if resource == nil {
@@ -536,11 +605,6 @@ func cleanupMDRBoundaryCR(ctx context.Context, resource *unstructured.Unstructur
 
 	current := resource.DeepCopy()
 	current.SetGroupVersionKind(mdrGVK)
-
-	if err := APIClient.Delete(ctx, current); err != nil && !k8serrors.IsNotFound(err) {
-		GinkgoWriter.Printf("WARNING: failed to delete MachineDeletionRemediation %s/%s: %v\n",
-			current.GetNamespace(), current.GetName(), err)
-	}
 
 	Eventually(func() error {
 		liveCR := &unstructured.Unstructured{}
@@ -554,6 +618,12 @@ func cleanupMDRBoundaryCR(ctx context.Context, resource *unstructured.Unstructur
 		}
 		if err != nil {
 			return err
+		}
+
+		// Still present: delete again. Deletes are idempotent, so this both
+		// performs the first delete and retries one that failed transiently.
+		if deleteErr := APIClient.Delete(ctx, liveCR); deleteErr != nil && !k8serrors.IsNotFound(deleteErr) {
+			return deleteErr
 		}
 
 		return fmt.Errorf("MachineDeletionRemediation %s/%s is still present",

@@ -148,10 +148,11 @@ Spec 3 — `Verify the MDR controller honors a MachineDeletionRemediation in ope
 | - | ---------------- | --------------- |
 | 16 | `Verifying the fake target node name does not belong to a real cluster node` | No `Node` named `mdr-boundary-fake-node` exists |
 | 17 | `Ensuring the openshift-machine-api namespace exists` | The namespace exists (created when missing on clusters without the machine API operator; never deleted — platform namespace) |
-| 18 | `Creating a MachineDeletionRemediation for the fake node in openshift-machine-api` | The CR is persisted in the MHC integration namespace |
-| 19 | `Waiting for the controller to process the CR through to the node lookup` | Same terminal conditions as step 13 — the MHC integration namespace is trusted like a platform namespace |
-| 20 | `Verifying no boundary event is emitted for the trusted CR` | No `IgnoredUntrustedNamespace` event for the full no-event window |
-| 21 | `DeferCleanup` teardown | Log lines and CR YAML dumped, CR deleted and waited for; `openshift-machine-api` itself is left in place |
+| 18 | `Removing a stale fixture CR from a previous hard-killed run` | A leftover `mdr-boundary-fake-node` CR in `openshift-machine-api` from a hard-killed run is deleted first — the sweep only covers generated namespaces, and the fixed-name create would fail with `AlreadyExists` |
+| 19 | `Creating a MachineDeletionRemediation for the fake node in openshift-machine-api` | The CR is persisted in the MHC integration namespace |
+| 20 | `Waiting for the controller to process the CR through to the node lookup` | Same terminal conditions as step 13 — the MHC integration namespace is trusted like a platform namespace |
+| 21 | `Verifying no boundary event is emitted for the trusted CR` | No `IgnoredUntrustedNamespace` event for the full no-event window |
+| 22 | `DeferCleanup` teardown | Log lines and CR YAML dumped, CR deleted and waited for; `openshift-machine-api` itself is left in place |
 
 ## 7. Pass criteria
 
