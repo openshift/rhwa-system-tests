@@ -18,6 +18,8 @@ for the person running the test, not for the test itself.
 | ------ | ------- | ----------- |
 | [`snr-watch.sh`](snr-watch.sh) | Nodes (`Ready`, cordon, boot ID, taint keys), `SelfNodeRemediation` and `NodeHealthCheck` CRs, the live `minPeersForRemediation`, and the agent pods with their ages | [`rhwa-1972`](../../docs/TESTCASES/rhwa-1972.md) — suits any destructive SNR spec |
 | [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and acceptance and OOS confirmation times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
+| [`medik8s-webhook-logs.sh`](medik8s-webhook-logs.sh) | Every controller-manager pod's webhook/admission log lines, plus the kube-apiserver audit log on every control-plane node, for any medik8s operator | [RHWA-2453](../../docs/TESTCASES/rhwa-2453-sbr-namespace-boundary.md) — suits any admission-webhook spec |
+| [`mdr-watch.sh`](mdr-watch.sh) | Nodes (`Ready`, cordon, boot ID, taints), `MachineDeletionRemediation` CRs in every namespace with their conditions, Machines with phase and deletion timestamps, and the operator-namespace pods | [RHWA-2453](../../docs/TESTCASES/rhwa-2453-mdr-namespace-boundary.md) — suits any MDR spec |
 
 ## `snr-watch.sh`
 
@@ -83,6 +85,29 @@ During release, the ownership annotation disappears and the pending condition cl
 
 The script marks changed lines with `*`. Missing fields appear as `<unset>`, and failed API reads have explicit messages.
 The display provides diagnostics. It cannot establish that a transient CR or taint never existed between reads.
+
+## `medik8s-webhook-logs.sh`
+
+```bash
+tools/watch/medik8s-webhook-logs.sh sbr          # filtered pod logs + audit log, follow
+tools/watch/medik8s-webhook-logs.sh mdr --raw    # unfiltered pod logs, follow
+tools/watch/medik8s-webhook-logs.sh all --no-audit
+```
+
+Tail any medik8s operator's controller-manager logs filtered to
+webhook/admission lines, plus the kube-apiserver audit log — the only place
+an admission *decision* is recorded: a rejected Create never reaches etcd and
+never becomes a cluster Event, so `oc get`-style tools have nothing to show.
+The audit log is tens to hundreds of MB with no `--follow` support via
+`oc adm node-logs --path=`, so it is polled with HTTP Range requests every
+`--audit-interval` seconds (default 5). Every pod behind the Deployment is
+tailed, and every control-plane node's audit log, because the request can
+land on any replica or any master. `OPERATOR` is one of `snr far mdr nhc nmo
+sbr all`; an operator whose Deployment is absent is reported, not silently
+skipped. Set `MEDIK8S_WATCH_NS` to override the namespace (default
+`openshift-workload-availability`). The audit section requires `curl`, `jq`,
+`openssl` and node-logs-level access, and skips itself with a clear message
+when any is missing; `--no-audit` runs pod logs only. Bash 3.2-safe.
 
 ## Adding one
 

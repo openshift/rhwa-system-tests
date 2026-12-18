@@ -197,3 +197,27 @@ keeps the spec non-destructive.
 - **Env vars (optional, has default)**: `MUST_GATHER_IMAGE` (overrides the default medik8s must-gather image)
 - **Standalone**: `ginkgo --label-filter="mdr" --focus="collects MDR data" ./tests/mdr-operator/...`
 - **Pass criteria**: MDR deployment Ready; node name `mdr-must-gather-nonexistent-node` confirmed absent from the cluster; MDRT and MDR CRs created; cluster has at least one node; at least one Running MDR controller pod found; `oc adm must-gather` exits successfully; collected output contains a node YAML under `cluster-scoped-resources/core/nodes` for every cluster node, both MDR CRD definitions (`machinedeletionremediations` and `machinedeletionremediationtemplates`), the MDRT CR YAML under its API-group resource path, the MDR CR YAML under its API-group resource path, at least one YAML under `namespaces/openshift-machine-api/`, the controller pod's own `<pod>.yaml`, and a **non-empty** log for the controller's `manager` container; after the test fixtures are deleted, exactly one non-terminating MDR controller pod is Running with all containers Ready
+
+### 12. Verify the MDR Webhook Rejects MachineDeletionRemediation Creates Outside Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
+
+Covers the trusted-namespace security boundary from machine-deletion-remediation
+(CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege
+escalation). Two specs prove the admission layer end to end: the remediation
+validating webhook `vmachinedeletionremediation.kb.io` - the enforcement of
+record in the webhook-only fix - rejects a foreign-namespace create
+synchronously, so the CR never reaches etcd. One spec targets the fake node
+`mdr-boundary-fake-node` (proven not to exist first); the other targets a
+real, Ready cluster node - the shape MachineHealthCheck would actually create
+when it triggers MDR. There is deliberately no controller-side gate behind
+the webhook, so a foreign CR that lands despite admission is processed by the
+pre-existing controller; testing that would test the accepted risk, not the
+fix. Full
+specification: [docs/TESTCASES/rhwa-2453-mdr-namespace-boundary.md](../../docs/TESTCASES/rhwa-2453-mdr-namespace-boundary.md).
+
+- **Operators**: MDR candidate build containing machine-deletion-remediation PR #234
+- **Cluster**: Any topology; the fake-node spec needs nothing, the real-node spec picks a Ready node at runtime (worker preferred)
+- **Environment**: Connected or disconnected; no NHC, SSH or storage needed
+- **Destructive**: No on a fixed build — both creates are denied synchronously and nothing reaches etcd; the fake-node spec is safe even without the webhook (only a `NodeNotFound` error is reachable), the real-node spec runs only after the `BeforeAll` guard confirms the webhook is registered
+- **Watching it**: `tools/watch/medik8s-webhook-logs.sh mdr` shows the validator invocation and `Admission denied` lines in the pod logs and the admission decision in the kube-apiserver audit log -- see [tools/watch](../../tools/watch/README.md)
+- **Standalone**: `ginkgo -v --always-emit-ginkgo-writer --label-filter="operator:mdr && stability:candidate" --focus="MDR Security - Namespace Boundary" ./tests/mdr-operator/...`
+- **Pass criteria**: Foreign-namespace creates for both the fake node and a real cluster node are rejected by `vmachinedeletionremediation.kb.io` with the boundary message (asserted through rendering-independent substrings) and are never persisted; the `BeforeAll` build guard fails fast on a build or deployment that predates or disables the webhook; cleanup removes the generated namespaces

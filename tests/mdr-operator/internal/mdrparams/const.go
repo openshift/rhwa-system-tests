@@ -166,4 +166,46 @@ const (
 	// MachineAPINamespace is the namespace holding Machine API resources, which MDR consumes
 	// and the must-gather image collects.
 	MachineAPINamespace = "openshift-machine-api"
+
+	// --- Namespace boundary (trusted namespaces, machine-deletion-remediation PR #234) constants ---.
+
+	// MDRForeignNamespaceErrMsgCore is the rendering-independent core of the
+	// admission denial emitted when a MachineDeletionRemediation CR is created
+	// outside the trusted namespaces. PR #234 renders the trusted set (the
+	// operator's own deployment namespace, the openshift-machine-api namespace
+	// where MachineHealthCheck creates MDR CRs, and the
+	// openshift-workload-availability prefix) in api/v1alpha1/boundary_webhook.go,
+	// so the spec asserts only this core, the rejected namespace and the
+	// denying webhook - never the full trusted-set rendering.
+	MDRForeignNamespaceErrMsgCore = "is only allowed to be created in trusted namespaces"
+
+	// MDRForeignNamespaceErrMsgRejectedFormat is the rendering-independent
+	// tail of the boundary denial, naming the rejected namespace.
+	MDRForeignNamespaceErrMsgRejectedFormat = "(got namespace %q)"
+
+	// ValidatingWebhookName is the MDR remediation admission webhook that
+	// guards MachineDeletionRemediation create and update requests. In the
+	// webhook-only CVE fix (machine-deletion-remediation PR #234) it is the
+	// enforcement of record - there is no controller-side gate behind it -
+	// and it ships with failurePolicy=Fail.
+	ValidatingWebhookName = "vmachinedeletionremediation.kb.io"
+
+	// DeploymentNamespaceEnvVar is set on the controller-manager only by
+	// builds that enforce the trusted-namespace boundary: the webhook
+	// resolves it as the only trust source and fails closed without it.
+	// Pre-boundary builds neither set it nor accept it.
+	DeploymentNamespaceEnvVar = "DEPLOYMENT_NAMESPACE"
+
+	// MDRBoundaryFakeNodeName is the fake node name used by the fake-node
+	// boundary spec. It must never match a real cluster node: the webhook
+	// denies the create that names it, and on a build without the webhook
+	// the controller can only reach a NodeNotFound error - a safe assertion
+	// failure, because no node or machine by that name exists to remediate.
+	MDRBoundaryFakeNodeName = "mdr-boundary-fake-node"
+
+	// NamespaceBoundaryRejectionCheckWindow bounds the not-persisted check
+	// after an admission denial. A webhook denial is synchronous - the CR
+	// never reaches etcd - so the window only needs to outlast a delayed
+	// cache update, not a whole remediation cycle.
+	NamespaceBoundaryRejectionCheckWindow = 30 * time.Second
 )
