@@ -197,3 +197,31 @@ keeps the spec non-destructive.
 - **Env vars (optional, has default)**: `MUST_GATHER_IMAGE` (overrides the default medik8s must-gather image)
 - **Standalone**: `ginkgo --label-filter="mdr" --focus="collects MDR data" ./tests/mdr-operator/...`
 - **Pass criteria**: MDR deployment Ready; node name `mdr-must-gather-nonexistent-node` confirmed absent from the cluster; MDRT and MDR CRs created; cluster has at least one node; at least one Running MDR controller pod found; `oc adm must-gather` exits successfully; collected output contains a node YAML under `cluster-scoped-resources/core/nodes` for every cluster node, both MDR CRD definitions (`machinedeletionremediations` and `machinedeletionremediationtemplates`), the MDRT CR YAML under its API-group resource path, the MDR CR YAML under its API-group resource path, at least one YAML under `namespaces/openshift-machine-api/`, the controller pod's own `<pod>.yaml`, and a **non-empty** log for the controller's `manager` container; after the test fixtures are deleted, exactly one non-terminating MDR controller pod is Running with all containers Ready
+
+## Namespace Boundary Tests
+
+### 12. Verify MDR Honors MachineDeletionRemediation CRs Only in Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
+
+Covers the trusted-namespace security boundary from machine-deletion-remediation
+(CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege
+escalation). MDR is the simplest of the boundary operators: it has no admission
+webhook — the controller-side Gate is the enforcement of record and the only
+enforcement layer — and no agent, so the specs create foreign-namespace CRs
+directly, exactly as a tenant with namespace edit can on any cluster. Three
+specs prove the two sides of the boundary end to end: a foreign-namespace CR is
+ignored (`IgnoredUntrustedNamespace` warning event, never any status
+condition), and CRs in the two non-default trusted namespaces — the
+`openshift-workload-availability` prefix and `openshift-machine-api`, where
+MachineHealthCheck creates MDR CRs — are honored through to the deterministic
+`RemediationCannotStartNodeNotFound` terminal state. All are nondestructive by
+construction: every CR targets the fake node `mdr-boundary-fake-node`, which
+the specs verify does not exist, so the Machine lookup always fails before any
+Machine could be deleted — on a pre-fix build too. Full specification:
+[docs/TESTCASES/rhwa-2453-mdr-namespace-boundary.md](../../docs/TESTCASES/rhwa-2453-mdr-namespace-boundary.md).
+
+- **Operators**: MDR candidate build containing machine-deletion-remediation PR #233
+- **Cluster**: Any topology; the machine API is never reached — the fake node ends the lookup first
+- **Environment**: Connected or disconnected; no NHC or SSH needed
+- **Destructive**: No — the Gate ignores the foreign CR; honored CRs can only reach `RemediationCannotStartNodeNotFound` on the fake node
+- **Standalone**: `ginkgo --label-filter="operator:mdr && stability:candidate" --focus="MDR Security - Namespace Boundary" ./tests/mdr-operator/...`
+- **Pass criteria**: A foreign-namespace CR emits `IgnoredUntrustedNamespace` and never gains a finalizer or status conditions, during both the acknowledgement wait and the observation window; CRs in a generated `openshift-workload-availability-*` namespace and in `openshift-machine-api` are processed through to `Processing=False`/`Succeeded=False` with the `RemediationCannotStartNodeNotFound` reason and emit no boundary event; the `BeforeAll` build guard confirms the deployed build carries the boundary (`DEPLOYMENT_NAMESPACE` env present); cleanup removes the CRs and generated namespaces and leaves `openshift-machine-api` in place
