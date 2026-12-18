@@ -73,7 +73,7 @@ make run-tests
 
 ## Tests
 
-### 1. Verify SNR Resources Are Installed and Running ([RHWA-1930](https://redhat.atlassian.net/browse/RHWA-1930))
+### 1. Verify SNR Resources Are Installed and Running ([OCP-54205](https://polarion.engineering.redhat.com/polarion/#/project/OSE/workitem?id=OCP-54205))
 
 Validates that the SelfNodeRemediationConfig CR exists, DaemonSet pods
 are running with no hostPort set (KSV024), and controller-manager pods are in Running state.

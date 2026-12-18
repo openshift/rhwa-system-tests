@@ -68,7 +68,7 @@ var _ = Describe(
 		})
 
 		It("Verify SNR resources are installed and running",
-			reportxml.ID("1930"),
+			reportxml.ID("54205"),
 			Label(labels.TierSmoke, labels.DisruptionNonDestructive,
 				labels.PlatformAny, labels.FrequencyPresubmit,
 				labels.ComponentDaemonSet), func() {

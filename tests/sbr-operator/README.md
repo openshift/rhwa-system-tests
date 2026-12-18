@@ -758,26 +758,3 @@ tools/watch/sbr-watch.sh --loop -n 5
 
 Run one disruptive case at a time. These draft cases require the proposed SBR feature and do not claim a passing live run.
 Version upgrades, power loss, journal contents, workload recovery, and reboot mechanism attribution remain outside scope.
-
-### 26. Verify the SBR Webhook Rejects StorageBasedRemediation Creates Outside Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
-
-Covers the trusted-namespace security boundary from storage-based-remediation
-(CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege
-escalation). Two specs prove the admission layer end to end: the remediation
-validating webhook `vstoragebasedremediation.kb.io` - the enforcement of
-record in the webhook-only fix - rejects a foreign-namespace create
-synchronously, so the CR never reaches etcd. One spec targets the fake node
-`sbr-boundary-fake-node` (proven not to exist first); the other targets a
-real, Ready cluster node - the shape an attacker would actually create. There
-is deliberately no controller-side gate behind the webhook, so a foreign CR
-that lands despite admission is processed by the pre-existing controller;
-testing that would test the accepted risk, not the fix. Full
-specification: [docs/TESTCASES/rhwa-2453-sbr-namespace-boundary.md](../../docs/TESTCASES/rhwa-2453-sbr-namespace-boundary.md).
-
-- **Operators**: SBR candidate build containing storage-based-remediation PR #240
-- **Cluster**: Any topology; the fake-node spec needs nothing, the real-node spec picks a Ready node at runtime (worker preferred)
-- **Environment**: Connected or disconnected; no NHC, SSH or storage needed
-- **Destructive**: No on a fixed build — both creates are denied synchronously and nothing reaches etcd; the fake-node spec is safe even without the webhook (only a `NodeNotFound` error is reachable), the real-node spec runs only after the `BeforeAll` guard confirms the webhook is registered
-- **Watching it**: `tools/watch/sbr-watch.sh --loop` shows the foreign-namespace CR in its all-namespace requests block; `tools/watch/medik8s-webhook-logs.sh sbr` shows the admission denial in the audit log -- see [tools/watch](../../tools/watch/README.md)
-- **Standalone**: `ginkgo -v --always-emit-ginkgo-writer --label-filter="operator:sbr && stability:candidate" --focus="SBR Security - Namespace Boundary" ./tests/sbr-operator/...`
-- **Pass criteria**: Foreign-namespace creates for both the fake node and a real cluster node are rejected by `vstoragebasedremediation.kb.io` with the boundary message (asserted through rendering-independent substrings) and are never persisted; the `BeforeAll` build guard fails fast on a build or deployment that predates or disables the webhook; cleanup removes the generated namespaces
