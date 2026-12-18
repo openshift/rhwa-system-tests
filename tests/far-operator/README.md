@@ -348,3 +348,38 @@ Validates expected FAR controller log messages during NHC-triggered remediation.
 ### 25. Verify Full NHC+FAR Interop Lifecycle ([OCP-90159](https://polarion.engineering.redhat.com/polarion/#/project/OSE/workitem?id=OCP-90159))
 
 Validates FAR CR completion, node recovery, schedulability, and removal of the FAR NoSchedule taint.
+
+## Namespace Boundary Tests
+
+### 26. Verify FAR Honors FenceAgentsRemediation CRs Only in Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
+
+Covers the trusted-namespace security boundary from fence-agents-remediation
+(CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege
+escalation). FAR gates both CR kinds, and the specs prove each gate end to
+end: the validating webhook (failurePolicy=Fail, served through the OLM CSV)
+rejects a foreign-namespace `FenceAgentsRemediation` create; the
+controller-side Gate ignores a foreign-namespace remediation that reaches
+storage while its validating webhook is temporarily scoped away from one
+generated test namespace; the Gate also ignores a foreign-namespace
+`FenceAgentsRemediationTemplate`, which on a pre-fix build would trigger the
+fence-agent status validation - the in-process execution of the template's
+agent against sampled nodes; and a remediation in a generated
+`openshift-workload-availability-*` namespace is honored through to the
+deterministic `RemediationFinishedNodeNotFound` terminal state, proving the
+boundary does not over-block the trusted prefix. All are nondestructive by
+construction: every remediation targets the fake node `far-boundary-fake-node`,
+which the specs verify does not exist, so the node lookup fails before any
+fence agent can execute - on a fixed and on a pre-fix build alike. The honored
+spec carries a dummy credentials Secret and the `--plug` node template
+because admission validates the parameter map, but the agent binary check is
+the only platform-dependent part and `fence_aws` ships in the operator image
+on every platform. Full
+specification:
+[docs/TESTCASES/rhwa-2453-far-namespace-boundary.md](../../docs/TESTCASES/rhwa-2453-far-namespace-boundary.md).
+
+- **Operators**: FAR candidate build containing fence-agents-remediation PR #263
+- **Cluster**: Any topology; no spec targets a real node, and the fence-agent executor is never reached
+- **Environment**: Connected or disconnected; no NHC, SSH or cloud credentials needed (the honored spec's Secret carries dummy values)
+- **Destructive**: No — the gate ignores the foreign CRs; the honored CR can only reach `RemediationFinishedNodeNotFound` on the fake node
+- **Standalone**: `ginkgo --label-filter="operator:far && stability:candidate" --focus="FAR Security - Namespace Boundary" ./tests/far-operator/...`
+- **Pass criteria**: A foreign-namespace create is rejected by `vfenceagentsremediation.kb.io` with the boundary message (asserted through rendering-independent substrings) and is never persisted; foreign-namespace remediation and template CRs that bypass admission emit `IgnoredUntrustedNamespace` and never gain a finalizer or status conditions, during both the acknowledgement wait and the observation window; a prefix-trusted remediation reaches `RemediationFinishedNodeNotFound` with no boundary event; cleanup removes the CRs, the dummy Secret and the generated namespaces, and restores both webhook selectors (the restore is registered before the bypass PATCH and retried within a bounded window, so a lost PATCH response or a transient failure cannot leak the exclusion); the startup sweep removes both leaked namespaces and any stale exclusion terms a hard-killed run left in the webhook selectors
