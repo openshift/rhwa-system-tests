@@ -204,7 +204,7 @@ var _ = Describe(
 					case len(devs) == 0:
 						GinkgoWriter.Printf("  %s: none\n", node.Name)
 					default:
-						GinkgoWriter.Printf("  %s: %v\n", node.Name, devs)
+						GinkgoWriter.Printf("  %s: %v identities: %v\n", node.Name, devs, WatchdogDeviceIdentitiesByNode[node.Name])
 					}
 				}
 			})
