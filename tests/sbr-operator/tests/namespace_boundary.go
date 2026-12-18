@@ -20,7 +20,9 @@ import (
 	"github.com/medik8s/system-tests/tests/sbr-operator/internal/sbrparams"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,6 +36,14 @@ var sbrBoundaryGVK = schema.GroupVersionKind{
 	Group:   sbrparams.CRDGroup,
 	Version: sbrparams.CRDVersion,
 	Kind:    "StorageBasedRemediation",
+}
+
+// sbrBoundaryConfigGVK is the GroupVersionKind of StorageBasedRemediationConfig
+// CRs.
+var sbrBoundaryConfigGVK = schema.GroupVersionKind{
+	Group:   sbrparams.CRDGroup,
+	Version: sbrparams.CRDVersion,
+	Kind:    "StorageBasedRemediationConfig",
 }
 
 // sbrWebhookState captures the validating-webhook configuration and the
@@ -53,13 +63,19 @@ type jsonPatchOperation struct {
 	Value interface{} `json:"value"`
 }
 
-// Both specs are nondestructive by construction: every StorageBasedRemediation
+// All three specs are nondestructive by construction: every StorageBasedRemediation
 // they create targets the fake node sbrparams.SBRBoundaryFakeNodeName, which
 // the specs first verify does not exist. On a fixed build the controller-side
 // Gate ignores the foreign CR before the node is ever looked up; on a pre-fix
 // build the controller processes it and can only reach a NodeNotFound error -
 // a safe assertion failure, because no node or agent by that name exists to
-// remediate. Neither spec depends on cluster size, worker roles or storage.
+// remediate. The config spec targets the RBAC-minting CVE primitive with an
+// empty spec, so nothing schedules even on a pre-fix build. None of the
+// specs depends on cluster size, worker roles or storage: the remediation
+// specs' positive gate acknowledgement is only observable where an sbr-agent
+// runs (the gated remediation reconciler lives in the agent, not the
+// manager) and is skipped otherwise, while the config spec's acknowledgement
+// comes from the manager and runs everywhere.
 var _ = Describe("SBR Security - Namespace Boundary",
 	Serial,
 	Ordered,
@@ -76,6 +92,10 @@ var _ = Describe("SBR Security - Namespace Boundary",
 			Expect(err).ToNot(HaveOccurred(), "Failed to get SBR deployment")
 			Expect(sbrDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
 				"SBR deployment is not Ready")
+
+			By("Verifying the deployed SBR build enforces the trusted-namespace boundary")
+
+			verifySBRBoundaryBuild(ctx, sbrDeployment)
 
 			By("Sweeping leaked namespace-boundary namespaces from previous runs")
 
@@ -181,7 +201,8 @@ var _ = Describe("SBR Security - Namespace Boundary",
 
 				By("Patching the SBR webhook to exclude only the generated namespace")
 
-				webhookState, bypassErr := bypassSBRWebhookForNamespace(ctx, namespace.Name)
+				webhookState, bypassErr := bypassSBRWebhookForNamespace(
+					ctx, sbrparams.ValidatingWebhookName, namespace.Name)
 				Expect(bypassErr).ToNot(HaveOccurred(),
 					"Failed to scope the SBR webhook away from namespace %q", namespace.Name)
 				DeferCleanup(func() {
@@ -197,11 +218,11 @@ var _ = Describe("SBR Security - Namespace Boundary",
 				foreignCR := buildSBRBoundaryCR(sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
 				DeferCleanup(func() {
 					By("DeferCleanup: deleting the foreign-namespace StorageBasedRemediation")
-					cleanupForeignSBRCR(ctx, foreignCR)
+					cleanupForeignCR(ctx, foreignCR)
 				})
 				DeferCleanup(func() {
 					By("DeferCleanup: dumping the live foreign-namespace StorageBasedRemediation")
-					printSBRCRYaml(ctx,
+					printCRYaml(ctx, sbrBoundaryGVK,
 						"Live foreign-namespace StorageBasedRemediation at teardown",
 						sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
 				})
@@ -228,29 +249,173 @@ var _ = Describe("SBR Security - Namespace Boundary",
 					return nil
 				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
 					"The foreign-namespace StorageBasedRemediation must be persisted while admission is bypassed")
-				printSBRCRYaml(ctx, "Created foreign-namespace StorageBasedRemediation",
+				printCRYaml(ctx, sbrBoundaryGVK, "Created foreign-namespace StorageBasedRemediation",
 					sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
 
-				By("Waiting for the controller to report that the foreign CR is ignored")
+				By("Checking whether a running sbr-agent can acknowledge the ignore")
 
-				// Invariant violations are terminal: a finalizer or status
-				// condition on the CR means a pre-fix controller processed it,
-				// and retrying the wait could let a later poll pass after the
-				// CR state changed back. Only the missing acknowledgement is
+				// The gated remediation reconciler - the only component that
+				// emits IgnoredUntrustedNamespace for StorageBasedRemediation
+				// CRs - runs inside the sbr-agent DaemonSet; the manager
+				// never watches remediation CRs. On clusters without a
+				// running agent (no StorageBasedRemediationConfig, or no
+				// shared storage to run one on) nobody watches the foreign
+				// CR at all: it is ignored by absence, which is safe but
+				// silent, so the positive acknowledgement below is only
+				// asserted where an agent actually runs.
+				if sbrAgentAvailableReplicas(ctx) > 0 {
+					By("Waiting for the agent's boundary gate to report that the foreign CR is ignored")
+
+					// Invariant violations are terminal: a finalizer or status
+					// condition on the CR means a pre-fix controller processed it,
+					// and retrying the wait could let a later poll pass after the
+					// CR state changed back. Only the missing acknowledgement is
+					// retryable.
+					Eventually(func() error {
+						if err := verifyForeignCRIsIgnored(ctx, sbrBoundaryGVK,
+							sbrparams.SBRBoundaryFakeNodeName, namespace.Name); err != nil {
+							Expect(err).ToNot(HaveOccurred(),
+								"A pre-fix build processed the foreign-namespace StorageBasedRemediation")
+						}
+
+						events, listErr := helpers.ListEventsForObject(ctx, EventsClient,
+							helpers.InvolvedObjectRef{
+								Kind:      "StorageBasedRemediation",
+								Name:      sbrparams.SBRBoundaryFakeNodeName,
+								Namespace: namespace.Name,
+								UID:       string(foreignCR.GetUID()),
+							})
+						if listErr != nil {
+							return listErr
+						}
+
+						for eventIdx := range events {
+							event := &events[eventIdx]
+							if event.Reason == sbrparams.IgnoredUntrustedNamespaceReason &&
+								event.Type == corev1.EventTypeWarning {
+								return nil
+							}
+						}
+
+						return fmt.Errorf(
+							"waiting for %s warning event on StorageBasedRemediation %s/%s",
+							sbrparams.IgnoredUntrustedNamespaceReason, namespace.Name, sbrparams.SBRBoundaryFakeNodeName)
+					}, sbrparams.NamespaceBoundaryEventTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
+						"The SBR agent's boundary gate must positively acknowledge that it ignores a foreign-namespace CR")
+				} else {
+					By("No sbr-agent is running: the positive gate acknowledgement is not " +
+						"observable on this cluster, verifying the negative invariants only")
+					GinkgoWriter.Printf(
+						"no sbr-agent DaemonSet with available replicas found - the " +
+							"IgnoredUntrustedNamespace event for a foreign StorageBasedRemediation " +
+							"is only emitted by the gated reconciler that runs inside the agent\n")
+				}
+
+				By("Verifying the foreign CR is never processed")
+
+				Consistently(func() error {
+					return verifyForeignCRIsIgnored(ctx, sbrBoundaryGVK,
+						sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
+				}, sbrparams.NamespaceBoundaryObservationWindow, sbrparams.DefaultPollInterval).Should(Succeed(),
+					"A foreign-namespace StorageBasedRemediation must never be processed")
+			})
+
+		It("Verify the SBR controller ignores a foreign-namespace StorageBasedRemediationConfig",
+			reportxml.ID("2350"),
+			Label(
+				labels.TierResiliency,
+				labels.DisruptionNonDestructive,
+				labels.PlatformAny,
+				labels.FrequencyNightly,
+				labels.ComponentController,
+				labels.StabilityCandidate,
+			),
+			func() {
+				By("Creating a foreign namespace that bypasses the SBR admission webhooks")
+
+				namespace := createSBRBoundaryNamespace(ctx)
+				DeferCleanup(func() {
+					Expect(deleteSBRBoundaryNamespace(ctx, namespace)).To(Succeed(),
+						"cleanup of namespace %q must succeed", namespace.Name)
+				})
+
+				By("Patching the SBR config webhook to exclude only the generated namespace")
+
+				configWebhookState, bypassErr := bypassSBRWebhookForNamespace(
+					ctx, sbrparams.ConfigValidatingWebhookName, namespace.Name)
+				Expect(bypassErr).ToNot(HaveOccurred(),
+					"Failed to scope the SBR config webhook away from namespace %q", namespace.Name)
+				DeferCleanup(func() {
+					Expect(restoreSBRWebhookNamespaceSelector(ctx, configWebhookState)).To(Succeed(),
+						"SBR config webhook namespace selector must be restored")
+				})
+
+				By("Creating a foreign-namespace StorageBasedRemediationConfig")
+
+				foreignConfig := buildSBRBoundaryConfigCR(namespace.Name)
+				// DeferCleanup runs LIFO: the dump executes first, then the
+				// CR delete (which waits for the object to be gone), then
+				// the cluster-scoped RBAC removal - after the config is gone
+				// a pre-fix controller can no longer recreate the bindings.
+				DeferCleanup(func() {
+					By("DeferCleanup: removing any agent RBAC a pre-fix build minted")
+					cleanupSBRBoundaryAgentRBAC(ctx, namespace.Name)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: deleting the foreign-namespace StorageBasedRemediationConfig")
+					cleanupForeignCR(ctx, foreignConfig)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: dumping the live foreign-namespace StorageBasedRemediationConfig")
+					printCRYaml(ctx, sbrBoundaryConfigGVK,
+						"Live foreign-namespace StorageBasedRemediationConfig at teardown",
+						sbrparams.SBRBoundaryFakeConfigName, namespace.Name)
+				})
+
+				// Same stale-admission-cache retry as the remediation spec:
+				// the selector patch is not synchronized with every
+				// apiserver's admission cache, so the first creates can still
+				// receive the old boundary denial on a fully fixed build.
+				// Retry that specific denial; every other error is terminal.
+				Eventually(func() error {
+					createErr := APIClient.Create(ctx, foreignConfig)
+					if createErr == nil || k8serrors.IsAlreadyExists(createErr) {
+						return nil
+					}
+					if strings.Contains(createErr.Error(), sbrparams.SBRForeignNamespaceErrMsgCore) {
+						return createErr
+					}
+					Expect(createErr).ToNot(HaveOccurred(),
+						"Failed to create the foreign-namespace StorageBasedRemediationConfig")
+
+					return nil
+				}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
+					"The foreign-namespace StorageBasedRemediationConfig must be persisted while admission is bypassed")
+				printCRYaml(ctx, sbrBoundaryConfigGVK, "Created foreign-namespace StorageBasedRemediationConfig",
+					sbrparams.SBRBoundaryFakeConfigName, namespace.Name)
+
+				By("Waiting for the manager's boundary gate to report that the foreign config is ignored")
+
+				// Unlike remediation CRs - whose gated reconciler runs inside
+				// the sbr-agent - the gated config reconciler runs in the
+				// controller-manager, so this positive acknowledgement is
+				// observable on every cluster, with or without a running
+				// agent. Invariant violations are terminal (see the
+				// remediation spec); only the missing acknowledgement is
 				// retryable.
 				Eventually(func() error {
-					if err := verifyForeignSBRIsIgnored(
-						ctx, sbrparams.SBRBoundaryFakeNodeName, namespace.Name); err != nil {
+					if err := verifyForeignCRIsIgnored(ctx, sbrBoundaryConfigGVK,
+						sbrparams.SBRBoundaryFakeConfigName, namespace.Name); err != nil {
 						Expect(err).ToNot(HaveOccurred(),
-							"A pre-fix build processed the foreign-namespace StorageBasedRemediation")
+							"A pre-fix build processed the foreign-namespace StorageBasedRemediationConfig")
 					}
 
 					events, listErr := helpers.ListEventsForObject(ctx, EventsClient,
 						helpers.InvolvedObjectRef{
-							Kind:      "StorageBasedRemediation",
-							Name:      sbrparams.SBRBoundaryFakeNodeName,
+							Kind:      "StorageBasedRemediationConfig",
+							Name:      sbrparams.SBRBoundaryFakeConfigName,
 							Namespace: namespace.Name,
-							UID:       string(foreignCR.GetUID()),
+							UID:       string(foreignConfig.GetUID()),
 						})
 					if listErr != nil {
 						return listErr
@@ -265,18 +430,29 @@ var _ = Describe("SBR Security - Namespace Boundary",
 					}
 
 					return fmt.Errorf(
-						"waiting for %s warning event on StorageBasedRemediation %s/%s",
-						sbrparams.IgnoredUntrustedNamespaceReason, namespace.Name, sbrparams.SBRBoundaryFakeNodeName)
+						"waiting for %s warning event on StorageBasedRemediationConfig %s/%s",
+						sbrparams.IgnoredUntrustedNamespaceReason, namespace.Name, sbrparams.SBRBoundaryFakeConfigName)
 				}, sbrparams.NamespaceBoundaryEventTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
-					"The SBR controller must positively acknowledge that it ignores a foreign-namespace CR")
+					"The SBR manager must positively acknowledge that it ignores a foreign-namespace config")
 
-				By("Verifying the foreign CR is never processed")
+				By("Verifying the privileged agent footprint is never minted in the foreign namespace")
 
+				// The config path is the CVE's actual escalation primitive:
+				// on a pre-fix build the controller-manager mints privileged
+				// RBAC for a tenant namespace from a foreign config (the
+				// sbr-agent ServiceAccount, its ClusterRoleBinding, and the
+				// privileged SCC binding) before creating the agent
+				// DaemonSet. On a fixed build the Gate ignores the config
+				// before any of these objects exist.
 				Consistently(func() error {
-					return verifyForeignSBRIsIgnored(
-						ctx, sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
+					if err := verifyForeignCRIsIgnored(ctx, sbrBoundaryConfigGVK,
+						sbrparams.SBRBoundaryFakeConfigName, namespace.Name); err != nil {
+						return err
+					}
+
+					return verifyNoAgentFootprint(ctx, namespace.Name)
 				}, sbrparams.NamespaceBoundaryObservationWindow, sbrparams.DefaultPollInterval).Should(Succeed(),
-					"A foreign-namespace StorageBasedRemediation must never be processed")
+					"A foreign-namespace StorageBasedRemediationConfig must never mint the agent footprint")
 			})
 	})
 
@@ -310,7 +486,7 @@ func sweepSBRBoundaryNamespaces(ctx context.Context) {
 // the target node by metadata.name; spec is intentionally empty, matching
 // buildSBR and the operator's own boundary e2e.
 func buildSBRBoundaryCR(nodeName, namespace string) *unstructured.Unstructured {
-	return &unstructured.Unstructured{
+	remediation := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": sbrparams.CRDGroup + "/" + sbrparams.CRDVersion,
 			"kind":       "StorageBasedRemediation",
@@ -321,6 +497,32 @@ func buildSBRBoundaryCR(nodeName, namespace string) *unstructured.Unstructured {
 			"spec": map[string]interface{}{},
 		},
 	}
+	remediation.SetGroupVersionKind(sbrBoundaryGVK)
+
+	return remediation
+}
+
+// buildSBRBoundaryConfigCR builds an unstructured
+// StorageBasedRemediationConfig with a deterministic name and an empty spec
+// (every spec field is optional; the config reconciler defaults them). The
+// deterministic name keeps the cluster-scoped RBAC names a pre-fix build
+// would mint predictable, so the footprint checks and cleanup can target
+// them exactly.
+func buildSBRBoundaryConfigCR(namespace string) *unstructured.Unstructured {
+	config := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": sbrparams.CRDGroup + "/" + sbrparams.CRDVersion,
+			"kind":       "StorageBasedRemediationConfig",
+			"metadata": map[string]interface{}{
+				"name":      sbrparams.SBRBoundaryFakeConfigName,
+				"namespace": namespace,
+			},
+			"spec": map[string]interface{}{},
+		},
+	}
+	config.SetGroupVersionKind(sbrBoundaryConfigGVK)
+
+	return config
 }
 
 // createSBRBoundaryNamespace creates a generated namespace for one
@@ -361,66 +563,205 @@ func deleteSBRBoundaryNamespace(
 	return nil
 }
 
-// verifyForeignSBRIsIgnored checks every externally observable invariant that
+// verifyForeignCRIsIgnored checks every externally observable invariant that
 // distinguishes an ignored foreign-namespace CR from one a pre-fix controller
 // processes: an honored CR gains the operator's finalizer and status
-// conditions (a NodeNotFound error, since the CR targets a node that does not
-// exist), while an ignored one is never touched. The boundary Gate runs before
-// the reconciler's node lookup, so these invariants hold exactly when the
-// gate is enforced.
-func verifyForeignSBRIsIgnored(ctx context.Context, crName, namespace string) error {
+// conditions (for a remediation, a NodeNotFound error, since the CR targets a
+// node that does not exist; for a config, the agent rollout conditions),
+// while an ignored one is never touched. The boundary Gate runs before any
+// reconciler logic, so these invariants hold exactly when the gate is
+// enforced.
+func verifyForeignCRIsIgnored(
+	ctx context.Context, gvk schema.GroupVersionKind, crName, namespace string,
+) error {
 	liveCR := &unstructured.Unstructured{}
-	liveCR.SetGroupVersionKind(sbrBoundaryGVK)
+	liveCR.SetGroupVersionKind(gvk)
 	if err := APIClient.Get(ctx, client.ObjectKey{
 		Name:      crName,
 		Namespace: namespace,
 	}, liveCR); err != nil {
-		return fmt.Errorf("failed to get foreign StorageBasedRemediation %s/%s: %w",
-			namespace, crName, err)
+		return fmt.Errorf("failed to get foreign %s %s/%s: %w",
+			gvk.Kind, namespace, crName, err)
 	}
 
 	if finalizers := liveCR.GetFinalizers(); len(finalizers) > 0 {
-		return fmt.Errorf("foreign StorageBasedRemediation %s/%s must not gain finalizers, got %v",
-			namespace, crName, finalizers)
+		return fmt.Errorf("foreign %s %s/%s must not gain finalizers, got %v",
+			gvk.Kind, namespace, crName, finalizers)
 	}
 
 	conditions, _, err := unstructured.NestedSlice(liveCR.Object, "status", "conditions")
 	if err != nil {
-		return fmt.Errorf("failed to read status conditions from StorageBasedRemediation %s/%s: %w",
-			namespace, crName, err)
+		return fmt.Errorf("failed to read status conditions from %s %s/%s: %w",
+			gvk.Kind, namespace, crName, err)
 	}
 
 	if len(conditions) > 0 {
-		return fmt.Errorf("foreign StorageBasedRemediation %s/%s must not gain status conditions, got %d",
-			namespace, crName, len(conditions))
+		return fmt.Errorf("foreign %s %s/%s must not gain status conditions, got %d",
+			gvk.Kind, namespace, crName, len(conditions))
 	}
 
 	return nil
 }
 
-// printSBRCRYaml dumps the live foreign-namespace CR as YAML through
+// verifySBRBoundaryBuild fails fast when the cluster runs an SBR build that
+// predates the trusted-namespace boundary
+// (medik8s/storage-based-remediation#235). A pre-boundary build passes the
+// Ready check in BeforeAll and then fails every boundary spec with
+// confusing timeouts: it has no Gate to emit IgnoredUntrustedNamespace and
+// no admission webhook to deny foreign CRs. Two deployment-level markers
+// separate the builds cheaply, without depending on image tags or log
+// access: only boundary builds give the controller-manager the
+// DEPLOYMENT_NAMESPACE env (the boundary resolves it as its only trust
+// source and fails closed without it), and only their bundle carries the
+// validating webhook definitions.
+func verifySBRBoundaryBuild(ctx context.Context, sbrDeployment *deployment.Builder) {
+	Expect(sbrDeployment.Definition.Spec.Template.Spec.Containers).ToNot(BeEmpty(),
+		"SBR deployment has no containers")
+	envFound := false
+
+	for _, envVar := range sbrDeployment.Definition.Spec.Template.Spec.Containers[0].Env {
+		if envVar.Name == sbrparams.DeploymentNamespaceEnvVar {
+			envFound = true
+
+			break
+		}
+	}
+
+	Expect(envFound).To(BeTrue(),
+		"the deployed SBR build predates the trusted-namespace boundary: the controller-manager "+
+			"has no %s env. Deploy medik8s/storage-based-remediation#235 (expected head 5327f137), "+
+			"not an upstream main snapshot",
+		sbrparams.DeploymentNamespaceEnvVar)
+
+	for _, webhookName := range []string{
+		sbrparams.ValidatingWebhookName, sbrparams.ConfigValidatingWebhookName,
+	} {
+		_, _, err := findSBRWebhookEntry(ctx, webhookName)
+		Expect(err).ToNot(HaveOccurred(),
+			"the deployed SBR bundle predates the trusted-namespace boundary: %v. "+
+				"Deploy medik8s/storage-based-remediation#235 (expected head 5327f137)",
+			err)
+	}
+}
+
+// sbrAgentAvailableReplicas returns the number of available sbr-agent pods
+// across the cluster, 0 when no agent DaemonSet exists. The DaemonSet is
+// minted by the config reconciler in a StorageBasedRemediationConfig's
+// namespace, so clusters without a config - or without the shared storage
+// the agent needs to run - legitimately have none, and the positive gate
+// acknowledgement for remediation CRs is not observable there.
+func sbrAgentAvailableReplicas(ctx context.Context) int32 {
+	daemonSetList := &appsv1.DaemonSetList{}
+	err := APIClient.List(ctx, daemonSetList,
+		client.MatchingLabels{sbrparams.SBRAgentDaemonSetAppLabelKey: sbrparams.SBRAgentName})
+	Expect(err).ToNot(HaveOccurred(), "Failed to list sbr-agent DaemonSets")
+
+	var available int32
+
+	for dsIdx := range daemonSetList.Items {
+		available += daemonSetList.Items[dsIdx].Status.NumberAvailable
+	}
+
+	return available
+}
+
+// verifyNoAgentFootprint asserts that none of the privileged objects the
+// config reconciler mints for an honored StorageBasedRemediationConfig exist
+// in the given namespace: the sbr-agent ServiceAccount and DaemonSet, the
+// ClusterRoleBinding to the operator's agent ClusterRole, and the
+// ClusterRoleBinding granting the privileged SCC. The names are the
+// operator's own deterministic naming, so their absence is a direct check of
+// the CVE's escalation primitive.
+func verifyNoAgentFootprint(ctx context.Context, namespace string) error {
+	serviceAccount := &corev1.ServiceAccount{}
+	if err := APIClient.Get(ctx, client.ObjectKey{
+		Name: sbrparams.SBRAgentName, Namespace: namespace,
+	}, serviceAccount); err == nil {
+		return fmt.Errorf("ServiceAccount %s/%s must not be created for a foreign-namespace config",
+			namespace, sbrparams.SBRAgentName)
+	} else if !k8serrors.IsNotFound(err) {
+		return err
+	}
+
+	daemonSet := &appsv1.DaemonSet{}
+	if err := APIClient.Get(ctx, client.ObjectKey{
+		Name: sbrparams.SBRAgentName, Namespace: namespace,
+	}, daemonSet); err == nil {
+		return fmt.Errorf("DaemonSet %s/%s must not be created for a foreign-namespace config",
+			namespace, sbrparams.SBRAgentName)
+	} else if !k8serrors.IsNotFound(err) {
+		return err
+	}
+
+	agentBinding := &rbacv1.ClusterRoleBinding{}
+	agentBindingName := fmt.Sprintf(sbrparams.SBRAgentClusterRoleBindingFormat,
+		namespace, sbrparams.SBRBoundaryFakeConfigName)
+	if err := APIClient.Get(ctx, client.ObjectKey{Name: agentBindingName}, agentBinding); err == nil {
+		return fmt.Errorf("ClusterRoleBinding %q must not be created for a foreign-namespace config",
+			agentBindingName)
+	} else if !k8serrors.IsNotFound(err) {
+		return err
+	}
+
+	sccBinding := &rbacv1.ClusterRoleBinding{}
+	sccBindingName := fmt.Sprintf(sbrparams.SBRAgentPrivilegedSCCBindingFormat, namespace)
+	if err := APIClient.Get(ctx, client.ObjectKey{Name: sccBindingName}, sccBinding); err == nil {
+		return fmt.Errorf("privileged-SCC ClusterRoleBinding %q must not be created for a "+
+			"foreign-namespace config", sccBindingName)
+	} else if !k8serrors.IsNotFound(err) {
+		return err
+	}
+
+	return nil
+}
+
+// cleanupSBRBoundaryAgentRBAC removes the cluster-scoped agent RBAC a
+// pre-fix build may have minted from the foreign config. On a fixed build
+// none of it exists and the deletes are no-ops; namespaced objects (the
+// ServiceAccount, the DaemonSet) are garbage collected with the namespace.
+func cleanupSBRBoundaryAgentRBAC(ctx context.Context, namespace string) {
+	bindingNames := []string{
+		fmt.Sprintf(sbrparams.SBRAgentClusterRoleBindingFormat,
+			namespace, sbrparams.SBRBoundaryFakeConfigName),
+		fmt.Sprintf(sbrparams.SBRAgentPrivilegedSCCBindingFormat, namespace),
+	}
+
+	for _, bindingName := range bindingNames {
+		binding := &rbacv1.ClusterRoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: bindingName},
+		}
+		if err := APIClient.Delete(ctx, binding); err != nil && !k8serrors.IsNotFound(err) {
+			GinkgoWriter.Printf("WARNING: failed to delete ClusterRoleBinding %q: %v\n",
+				bindingName, err)
+		}
+	}
+}
+
+// printCRYaml dumps the live foreign-namespace CR as YAML through
 // GinkgoWriter, so a failed run's output shows exactly what was created and
 // what the controller did -- or did not do -- to it: a pre-fix build that
 // processes the CR leaves a finalizer and status conditions visible right in
 // the failure log. GinkgoWriter emits on failure (or with
 // -ginkgo.always-emit-ginkgo-writer), so a passing run stays quiet.
-func printSBRCRYaml(ctx context.Context, message, crName, namespace string) {
+func printCRYaml(
+	ctx context.Context, gvk schema.GroupVersionKind, message, crName, namespace string,
+) {
 	liveCR := &unstructured.Unstructured{}
-	liveCR.SetGroupVersionKind(sbrBoundaryGVK)
+	liveCR.SetGroupVersionKind(gvk)
 	if err := APIClient.Get(ctx, client.ObjectKey{
 		Name:      crName,
 		Namespace: namespace,
 	}, liveCR); err != nil {
-		GinkgoWriter.Printf("%s: failed to get StorageBasedRemediation %s/%s: %v\n",
-			message, namespace, crName, err)
+		GinkgoWriter.Printf("%s: failed to get %s %s/%s: %v\n",
+			message, gvk.Kind, namespace, crName, err)
 
 		return
 	}
 
 	yamlBytes, err := yaml.Marshal(liveCR.Object)
 	if err != nil {
-		GinkgoWriter.Printf("%s: failed to marshal StorageBasedRemediation %s/%s: %v\n",
-			message, namespace, crName, err)
+		GinkgoWriter.Printf("%s: failed to marshal %s %s/%s: %v\n",
+			message, gvk.Kind, namespace, crName, err)
 
 		return
 	}
@@ -428,21 +769,21 @@ func printSBRCRYaml(ctx context.Context, message, crName, namespace string) {
 	GinkgoWriter.Printf("%s:\n%s\n", message, string(yamlBytes))
 }
 
-// bypassSBRWebhookForNamespace temporarily changes the SBR remediation
-// webhook's namespace selector so it no longer matches the generated test
-// namespace, allowing a StorageBasedRemediation to reach storage and exercise
-// the controller-side Gate. The exclusion is surgical: a
+// bypassSBRWebhookForNamespace temporarily changes the namespace selector of
+// the named SBR admission webhook so it no longer matches the generated test
+// namespace, allowing the boundary CRs to reach storage and exercise the
+// controller-side Gate. The exclusion is surgical: a
 // kubernetes.io/metadata.name NotIn expression is appended to the selector's
 // existing terms, so every other namespace keeps its current admission
 // behavior.
 func bypassSBRWebhookForNamespace(
-	ctx context.Context, namespaceName string,
+	ctx context.Context, webhookName, namespaceName string,
 ) (*sbrWebhookState, error) {
 	if namespaceName == "" {
-		return nil, fmt.Errorf("cannot bypass the SBR webhook for an empty namespace")
+		return nil, fmt.Errorf("cannot bypass webhook %q for an empty namespace", webhookName)
 	}
 
-	configuration, index, err := findSBRValidatingWebhook(ctx)
+	configuration, index, err := findSBRWebhookEntry(ctx, webhookName)
 	if err != nil {
 		return nil, err
 	}
@@ -462,7 +803,8 @@ func bypassSBRWebhookForNamespace(
 		return nil, err
 	}
 
-	GinkgoWriter.Printf("SBR webhook temporarily bypassed for namespace %s\n", namespaceName)
+	GinkgoWriter.Printf("SBR webhook %s temporarily bypassed for namespace %s\n",
+		webhookName, namespaceName)
 
 	return &sbrWebhookState{
 		configuration:    configuration,
@@ -484,12 +826,12 @@ func restoreSBRWebhookNamespaceSelector(
 		ctx, state.configuration, state.index, state.originalSelector)
 }
 
-// findSBRValidatingWebhook locates the SBR remediation admission webhook
-// entry dynamically rather than assuming the enclosing
-// ValidatingWebhookConfiguration name: on OLM installs OLM derives the
-// configuration from the CSV webhook definition.
-func findSBRValidatingWebhook(
-	ctx context.Context,
+// findSBRWebhookEntry locates the named SBR admission webhook entry
+// dynamically rather than assuming the enclosing ValidatingWebhookConfiguration
+// name: on OLM installs OLM derives the configuration from the CSV webhook
+// definition.
+func findSBRWebhookEntry(
+	ctx context.Context, webhookName string,
 ) (*admissionregistrationv1.ValidatingWebhookConfiguration, int, error) {
 	configList := &admissionregistrationv1.ValidatingWebhookConfigurationList{}
 	if err := APIClient.List(ctx, configList); err != nil {
@@ -500,14 +842,14 @@ func findSBRValidatingWebhook(
 		configuration := &configList.Items[configIdx]
 
 		for webhookIdx := range configuration.Webhooks {
-			if configuration.Webhooks[webhookIdx].Name == sbrparams.ValidatingWebhookName {
+			if configuration.Webhooks[webhookIdx].Name == webhookName {
 				return configuration, webhookIdx, nil
 			}
 		}
 	}
 
 	return nil, -1, fmt.Errorf(
-		"no ValidatingWebhookConfiguration contains webhook %q", sbrparams.ValidatingWebhookName)
+		"no ValidatingWebhookConfiguration contains webhook %q", webhookName)
 }
 
 // patchSBRWebhookNamespaceSelector applies a JSON Patch to one field of one
@@ -532,33 +874,32 @@ func patchSBRWebhookNamespaceSelector(
 		ctx, configuration, client.RawPatch(types.JSONPatchType, patchBytes),
 	); err != nil {
 		return fmt.Errorf("failed to patch SBR webhook %q: %w",
-			sbrparams.ValidatingWebhookName, err)
+			configuration.Webhooks[index].Name, err)
 	}
 
 	return nil
 }
 
-// cleanupForeignSBRCR force-removes the foreign-namespace
-// StorageBasedRemediation: when a pre-fix controller has added its finalizer,
-// the finalizer is stripped first (the Gate would release only SBR-owned
-// finalizers on a fixed build), the CR is deleted and waited for. Safe to
-// call when the CR was never created or is already gone.
-func cleanupForeignSBRCR(ctx context.Context, resource *unstructured.Unstructured) {
+// cleanupForeignCR force-removes the foreign-namespace boundary CR: when a
+// pre-fix controller has added its finalizer, the finalizer is stripped
+// first (the Gate would release only SBR-owned finalizers on a fixed
+// build), the CR is deleted and waited for. Safe to call when the CR was
+// never created or is already gone.
+func cleanupForeignCR(ctx context.Context, resource *unstructured.Unstructured) {
 	if resource == nil {
 		return
 	}
 
 	current := resource.DeepCopy()
-	current.SetGroupVersionKind(sbrBoundaryGVK)
 
 	if err := APIClient.Delete(ctx, current); err != nil && !k8serrors.IsNotFound(err) {
-		GinkgoWriter.Printf("WARNING: failed to delete StorageBasedRemediation %s/%s: %v\n",
-			current.GetNamespace(), current.GetName(), err)
+		GinkgoWriter.Printf("WARNING: failed to delete %s %s/%s: %v\n",
+			current.GetKind(), current.GetNamespace(), current.GetName(), err)
 	}
 
 	Eventually(func() error {
 		liveCR := &unstructured.Unstructured{}
-		liveCR.SetGroupVersionKind(sbrBoundaryGVK)
+		liveCR.SetGroupVersionKind(current.GroupVersionKind())
 		err := APIClient.Get(ctx, client.ObjectKey{
 			Name:      current.GetName(),
 			Namespace: current.GetNamespace(),
@@ -586,9 +927,9 @@ func cleanupForeignSBRCR(ctx context.Context, resource *unstructured.Unstructure
 			}
 		}
 
-		return fmt.Errorf("StorageBasedRemediation %s/%s is still present",
-			current.GetNamespace(), current.GetName())
+		return fmt.Errorf("%s %s/%s is still present",
+			current.GetKind(), current.GetNamespace(), current.GetName())
 	}, medik8sparams.DefaultTimeout, sbrparams.DefaultPollInterval).Should(Succeed(),
-		"StorageBasedRemediation %s/%s must be deleted during cleanup",
-		current.GetNamespace(), current.GetName())
+		"%s %s/%s must be deleted during cleanup",
+		current.GetKind(), current.GetNamespace(), current.GetName())
 }

@@ -741,12 +741,49 @@ const (
 	// record, the webhook is fast feedback only.
 	ValidatingWebhookName = "vstoragebasedremediation.kb.io"
 
+	// ConfigValidatingWebhookName is the SBR config admission webhook that
+	// guards StorageBasedRemediationConfig requests. It ships with
+	// failurePolicy=Fail.
+	ConfigValidatingWebhookName = "vstoragebasedremediationconfig.kb.io"
+
+	// DeploymentNamespaceEnvVar is set on the controller-manager only by
+	// builds that enforce the trusted-namespace boundary: the boundary
+	// resolves it as the only trust source and fails closed without it.
+	// Pre-boundary builds neither set it nor accept it.
+	DeploymentNamespaceEnvVar = "DEPLOYMENT_NAMESPACE"
+
 	// SBRBoundaryFakeNodeName is the fake node name used by both boundary
 	// specs. It must never match a real cluster node: on a fixed build the
 	// creates it names are ignored or rejected, and on a pre-fix build the
 	// controller can only reach a NodeNotFound error - a safe assertion
 	// failure, because no node or agent by that name exists to remediate.
 	SBRBoundaryFakeNodeName = "sbr-boundary-fake-node"
+
+	// SBRBoundaryFakeConfigName is the name of the foreign-namespace
+	// StorageBasedRemediationConfig created by the config boundary spec. A
+	// deterministic name keeps the ClusterRoleBinding names a pre-fix build
+	// would mint predictable, so cleanup can always remove them.
+	SBRBoundaryFakeConfigName = "sbr-boundary-fake-config"
+
+	// SBRAgentName is the name of the sbr-agent ServiceAccount and DaemonSet
+	// that the config reconciler mints in a StorageBasedRemediationConfig's
+	// namespace. The DaemonSet carries the app label below.
+	SBRAgentName = "sbr-agent"
+
+	// SBRAgentDaemonSetAppLabelKey is the label key shared by every
+	// sbr-agent DaemonSet, used to discover running agents cluster-wide.
+	SBRAgentDaemonSetAppLabelKey = "app"
+
+	// SBRAgentClusterRoleBindingFormat is the name pattern of the
+	// ClusterRoleBinding that binds the agent ServiceAccount in a config's
+	// namespace to the operator's agent ClusterRole (arguments: namespace,
+	// config name).
+	SBRAgentClusterRoleBindingFormat = "sbr-agent-%s-%s"
+
+	// SBRAgentPrivilegedSCCBindingFormat is the name pattern of the
+	// ClusterRoleBinding that grants the agent ServiceAccount use of the
+	// privileged SCC (argument: namespace).
+	SBRAgentPrivilegedSCCBindingFormat = "sbr-operator-sbr-agent-privileged-scc-%s"
 
 	// NamespaceBoundaryEventTimeout bounds the wait for the controller's
 	// IgnoredUntrustedNamespace warning event on a foreign-namespace CR.
