@@ -352,19 +352,23 @@ concurrently -- both reboot and recover independently.
 
 ### 22. Verify SNR Honors SelfNodeRemediation CRs Only in the Operator Namespace ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
 
-Covers the namespace authorization boundary from self-node-remediation. Two specs prove the two enforcement layers that matter end to end:
-the validating webhook rejects a foreign-namespace create, and the controller
+Covers the namespace authorization boundary from self-node-remediation. Three specs prove the three enforcement layers that matter end to end:
+the validating webhook rejects a foreign-namespace create; the controller
 ignores a foreign-namespace CR that reaches storage while admission is
-temporarily scoped away from one generated test namespace. Full specification:
+temporarily scoped away from one generated test namespace; and the peer-health
+gRPC server — a second, independent reader of `SelfNodeRemediation` CRs — skips
+a foreign-namespace CR named after a real node rather than rebooting it. Full
+specification:
 [docs/TESTCASES/rhwa-2453.md](../../docs/TESTCASES/rhwa-2453.md).
 
-- **Operators**: SNR candidate build containing self-node-remediation PR #409
-- **Cluster**: Any topology for both specs; neither targets a real node
+- **Operators**: SNR candidate build containing self-node-remediation PR #411
+- **Cluster**: Specs 1 and 2 any topology (neither targets a real node); spec 3 (peer-health) needs 3+ Ready nodes and names a real master
 - **Environment**: Connected or disconnected; no NHC, SSH or storage needed
-- **Destructive**: No. Both specs target the fake node `incorrect-node-name`; a pre-fix build that honors the foreign CR can only fail assertions (no finalizer/`IgnoredUntrustedNamespace` checks), not reboot anything
-- **Watching it**: `tools/node-preflight.sh` before the run, then **both** watch tools while it runs — `tools/watch/medik8s-webhook-logs.sh snr` shows the admission 403 and the bypassed create -> 201, `tools/watch/snr-watch.sh --loop` shows the foreign-namespace CR in its `remediation CRs` block -- see [tools/watch](../../tools/watch/README.md)
-- **Standalone**: `ginkgo --label-filter="operator:snr && tier:resiliency" --focus="foreign-namespace SelfNodeRemediation" ./tests/snr-operator/...`
-- **Pass criteria**: A foreign-namespace create is rejected with the exact namespace-boundary message and is never persisted; a foreign-namespace CR that bypasses the webhook emits `IgnoredUntrustedNamespace` and never gains a finalizer or status conditions; cleanup removes the CR and generated namespace and restores the webhook selector
+- **Destructive**: Specs 1 and 2: no (fake node `incorrect-node-name`). Spec 3: **yes** — on a pre-fix build the peer-health server honors the foreign CR and reboots the real target node; labeled `disruption:destructive` and gated on 3+ Ready nodes
+- **Watching it**: `tools/node-preflight.sh` before the run, then **both** watch tools while it runs — `tools/watch/medik8s-webhook-logs.sh snr` shows the admission 403 and the bypassed create -> 201, `tools/watch/snr-watch.sh --loop` shows the foreign-namespace CR in its `remediation CRs` block (and, for spec 3, the real target staying Ready) -- see [tools/watch](../../tools/watch/README.md)
+- **Standalone (all three)**: `ginkgo --label-filter="operator:snr && stability:candidate" --focus="Namespace Boundary" ./tests/snr-operator/...`
+- **Standalone (non-destructive only)**: `ginkgo --label-filter="operator:snr && stability:candidate && disruption:nondestructive" --focus="Namespace Boundary" ./tests/snr-operator/...`
+- **Pass criteria**: A foreign-namespace create is rejected with the namespace-boundary message and is never persisted; a foreign-namespace CR that bypasses the webhook emits `IgnoredUntrustedNamespace` and never gains a finalizer or status conditions; a foreign-namespace CR named after a real node never remediates it (node stays Ready, same boot ID, no remediation taint) and the peer-health server never reports it unhealthy; cleanup removes the CRs and generated namespaces, restores the webhook selector, and recovers the target node
 
 ### 20. Verify an Isolated SNR Agent Honours the Configured minPeersForRemediation ([RHWA-1972](https://redhat.atlassian.net/browse/RHWA-1972))
 

@@ -144,13 +144,6 @@ const (
 
 	// --- Namespace boundary (self-node-remediation trusted namespaces) constants ---.
 
-	// SNRForeignNamespaceErrMsgFormat is the admission denial emitted
-	// when a SelfNodeRemediation CR is created outside the trusted namespaces.
-	// The trusted set is the operator namespace plus the
-	// openshift-workload-availability prefix.
-	SNRForeignNamespaceErrMsgFormat = "SelfNodeRemediation %q is only allowed to be created in trusted namespaces: " +
-		"%s, %s* (got namespace %q)"
-
 	// RemediationIgnoredWrongNamespaceReason is the Kubernetes event reason
 	// emitted by the trusted-namespace gate when it ignores a
 	// foreign-namespace CR.
@@ -179,6 +172,26 @@ const (
 	// WebhookBypassLabelValue is the value carried by the generated namespace
 	// that the SNR validating webhook is temporarily scoped away from.
 	WebhookBypassLabelValue = "true"
+
+	// PeerHealthNodeHealthyMessage is the peer-health server log line emitted
+	// when a queried node has no matching SelfNodeRemediation and is therefore
+	// considered healthy. On a fixed build this is what a foreign-namespace CR
+	// produces, because the server skips untrusted namespaces.
+	PeerHealthNodeHealthyMessage = "no matching SNR found, node is considered healthy"
+
+	// PeerHealthNodeUnhealthyMessage is the peer-health server log line emitted
+	// when a queried node has a matching SelfNodeRemediation and is therefore
+	// considered unhealthy. A pre-fix build logs this for a node named by a
+	// foreign-namespace CR -- the regression the peer-health boundary spec
+	// guards against.
+	PeerHealthNodeUnhealthyMessage = "found matching SNR, node is unhealthy"
+
+	// PeerHealthObservationWindow is how long the real target node is watched
+	// after the foreign-namespace CR is created. It must outlast the worst-case
+	// time for a regressed build to drive the node to reboot (observed ~1-2 min
+	// on a compact cluster with minPeersForRemediation=1 and apiCheckInterval=
+	// 15s); 4 minutes leaves margin.
+	PeerHealthObservationWindow = 4 * time.Minute
 
 	// WorkloadPodReadyTimeout is how long to wait for a test workload pod
 	// to reach Running phase.
