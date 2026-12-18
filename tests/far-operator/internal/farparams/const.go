@@ -31,6 +31,101 @@ const (
 	// FenceAgentsRemediationTemplateCRDName is the full CRD name for FenceAgentsRemediationTemplate.
 	FenceAgentsRemediationTemplateCRDName = "fenceagentsremediationtemplates.fence-agents-remediation.medik8s.io"
 
+	// Trusted-namespace boundary constants (CVE-2026-133354 / RHSB-2026-022).
+
+	// CRDGroup is the Kubernetes API group for all FAR custom resources.
+	CRDGroup = "fence-agents-remediation.medik8s.io"
+
+	// CRDVersion is the API version for all FAR custom resources.
+	CRDVersion = "v1alpha1"
+
+	// DeploymentNamespaceEnvVar is set on the controller-manager only by
+	// builds that enforce the trusted-namespace boundary: the boundary
+	// resolves it as the operator's own namespace - its only trust source -
+	// and fails closed without it. Pre-boundary builds neither set it nor
+	// fail without it.
+	DeploymentNamespaceEnvVar = "DEPLOYMENT_NAMESPACE"
+
+	// ValidatingWebhookName is the FAR validating admission webhook that
+	// enforces the trusted-namespace boundary on FenceAgentsRemediation
+	// requests. The boundary check lives in the validators only - the
+	// defaulters carry no trust - and it ships with failurePolicy=Fail
+	// through the OLM CSV.
+	ValidatingWebhookName = "vfenceagentsremediation.kb.io"
+
+	// TemplateValidatingWebhookName is the FenceAgentsRemediationTemplate
+	// validating admission webhook that enforces the boundary.
+	TemplateValidatingWebhookName = "vfenceagentsremediationtemplate.kb.io"
+
+	// FARBoundaryFakeNodeName is the fake node name used by every boundary
+	// spec. FAR resolves the target node from the CR's name (or its node
+	// annotation), so the fake name makes every spec nondestructive on any
+	// build: honored CRs deterministically end at the
+	// RemediationFinishedNodeNotFound terminal state before any fence agent
+	// is ever executed.
+	FARBoundaryFakeNodeName = "far-boundary-fake-node"
+
+	// FARBoundaryTemplateName is the fake name used for the boundary
+	// FenceAgentsRemediationTemplate CR.
+	FARBoundaryTemplateName = "far-boundary-fake-template"
+
+	// FARBoundarySecretName is the dummy credentials Secret created beside
+	// the honored FAR: admission validates that the spec carries parameters
+	// or secrets and builds the fence-agent parameter map from them, but
+	// never executes the agent - the fake node ends the flow first.
+	FARBoundarySecretName = "far-boundary-creds"
+
+	// FARForeignNamespaceErrMsgCore is the rendering-independent core of the
+	// admission denial emitted when a FAR CR is created outside the trusted
+	// namespaces. The exact rendering of the trusted set changed within
+	// medik8s/common PR #41's review lifetime (the prefix used to render as
+	// "P*", now as "P, P-*"), so the specs assert only this core, the
+	// rejected namespace and the denying webhook - never the full
+	// trusted-set rendering.
+	FARForeignNamespaceErrMsgCore = "is only allowed to be created in trusted namespaces"
+
+	// FARForeignNamespaceErrMsgRejectedFormat is the rendering-independent
+	// tail of the boundary denial, naming the rejected namespace.
+	FARForeignNamespaceErrMsgRejectedFormat = "(got namespace %q)"
+
+	// IgnoredUntrustedNamespaceReason is the Kubernetes event reason emitted
+	// by the boundary Gate when the FAR controller ignores a
+	// foreign-namespace CR.
+	IgnoredUntrustedNamespaceReason = "IgnoredUntrustedNamespace"
+
+	// ConditionReasonNodeNotFound is the condition reason FAR sets when an
+	// honored CR's name matches no node: remediation is skipped and no fence
+	// agent is executed - the terminal state the honored spec asserts.
+	ConditionReasonNodeNotFound = "RemediationFinishedNodeNotFound"
+
+	// NamespaceBoundaryEventTimeout bounds the wait for the controller's
+	// IgnoredUntrustedNamespace warning event on a foreign-namespace CR.
+	NamespaceBoundaryEventTimeout = 2 * time.Minute
+
+	// NamespaceBoundaryObservationWindow is how long the foreign-namespace CR
+	// must stay untouched after the controller has acknowledged ignoring it.
+	NamespaceBoundaryObservationWindow = 2 * time.Minute
+
+	// NamespaceBoundaryNoEventWindow bounds the check that honored CRs never
+	// emit a boundary event.
+	NamespaceBoundaryNoEventWindow = 30 * time.Second
+
+	// NamespaceBoundaryRejectionCheckWindow bounds the not-persisted check
+	// after an admission denial. A webhook denial is synchronous - the CR
+	// never reaches storage - so the window only needs to outlast a delayed
+	// cache update.
+	NamespaceBoundaryRejectionCheckWindow = 30 * time.Second
+
+	// ForeignNamespacePrefix generates the tenant namespaces for the
+	// boundary specs.
+	ForeignNamespacePrefix = "far-namespace-boundary-"
+
+	// WAOPrefixedNamespacePrefix generates namespaces that match the
+	// openshift-workload-availability platform prefix the boundary trusts.
+	// The generated name keeps the prefix, so the GenerateName suffix cannot
+	// break the prefix match.
+	WAOPrefixedNamespacePrefix = "openshift-workload-availability-boundary-"
+
 	// PSAEnforceLabelKey is the Pod Security Admission enforcement label key.
 	PSAEnforceLabelKey = "pod-security.kubernetes.io/enforce"
 	// PSAExpectedLevel is the expected PSA enforcement level for the operator namespace.
