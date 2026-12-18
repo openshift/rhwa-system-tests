@@ -348,16 +348,36 @@ var _ = Describe("SBR Security - Namespace Boundary",
 						"cleanup of namespace %q must succeed", namespace.Name)
 				})
 
-				By("Patching the SBR config webhook to exclude only the generated namespace")
+				By("Checking whether the SBR config webhook is deployed")
 
-				configWebhookState, bypassErr := bypassSBRWebhookForNamespace(
-					ctx, sbrparams.ConfigValidatingWebhookName, namespace.Name)
-				Expect(bypassErr).ToNot(HaveOccurred(),
-					"Failed to scope the SBR config webhook away from namespace %q", namespace.Name)
-				DeferCleanup(func() {
-					Expect(restoreSBRWebhookNamespaceSelector(ctx, configWebhookState)).To(Succeed(),
-						"SBR config webhook namespace selector must be restored")
-				})
+				// The OLM bundle ships only the remediation webhook through the
+				// CSV; the config webhook is a dev-overlay extra (see
+				// docs/admission-webhook-validation.md in the SBR PR). Where it
+				// is deployed, exclude the generated namespace from it so the
+				// foreign config reaches storage and exercises the manager's
+				// gate; where it is not, nothing denies the create and no
+				// bypass is needed.
+				var configWebhookState *sbrWebhookState
+
+				if _, _, findErr := findSBRWebhookEntry(
+					ctx, sbrparams.ConfigValidatingWebhookName); findErr == nil {
+					By("Patching the SBR config webhook to exclude only the generated namespace")
+
+					var bypassErr error
+					configWebhookState, bypassErr = bypassSBRWebhookForNamespace(
+						ctx, sbrparams.ConfigValidatingWebhookName, namespace.Name)
+					Expect(bypassErr).ToNot(HaveOccurred(),
+						"Failed to scope the SBR config webhook away from namespace %q", namespace.Name)
+					DeferCleanup(func() {
+						Expect(restoreSBRWebhookNamespaceSelector(ctx, configWebhookState)).To(Succeed(),
+							"SBR config webhook namespace selector must be restored")
+					})
+				} else {
+					By("SBR config webhook is not deployed (OLM serves the remediation webhook only)")
+					GinkgoWriter.Printf(
+						"no SBR config webhook found - nothing denies foreign config creates, " +
+							"skipping the admission bypass\n")
+				}
 
 				By("Creating a foreign-namespace StorageBasedRemediationConfig")
 
@@ -648,14 +668,21 @@ func verifySBRBoundaryBuild(ctx context.Context, sbrDeployment *deployment.Build
 			"not an upstream main snapshot",
 		sbrparams.DeploymentNamespaceEnvVar)
 
-	for _, webhookName := range []string{
-		sbrparams.ValidatingWebhookName, sbrparams.ConfigValidatingWebhookName,
-	} {
-		_, _, err := findSBRWebhookEntry(ctx, webhookName)
-		Expect(err).ToNot(HaveOccurred(),
-			"the deployed SBR bundle predates the trusted-namespace boundary: %v. "+
-				"Deploy medik8s/storage-based-remediation#235 (expected head 5327f137)",
-			err)
+	// The remediation webhook is the OLM bundle's only CSV webhook
+	// definition and must always be present. The config webhook is a
+	// dev-overlay extra (make deploy-webhook): production keeps it
+	// disabled (see docs/admission-webhook-validation.md in the SBR PR),
+	// so its absence is a deployment mode, not a wrong-build signal.
+	_, _, err := findSBRWebhookEntry(ctx, sbrparams.ValidatingWebhookName)
+	Expect(err).ToNot(HaveOccurred(),
+		"the deployed SBR bundle predates the trusted-namespace boundary: %v. "+
+			"Deploy medik8s/storage-based-remediation#235 (expected head 5327f137)",
+		err)
+
+	if _, _, err := findSBRWebhookEntry(ctx, sbrparams.ConfigValidatingWebhookName); err != nil {
+		GinkgoWriter.Printf(
+			"SBR config webhook is not deployed (the OLM bundle serves the remediation " +
+				"webhook only); the config spec will skip the admission bypass\n")
 	}
 }
 
