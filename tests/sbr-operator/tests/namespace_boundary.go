@@ -216,6 +216,7 @@ var _ = Describe("SBR Security - Namespace Boundary",
 				// create that lands on a stale admission cache is retried, so
 				// the CR may exist even when a retry loop reports failure.
 				foreignCR := buildSBRBoundaryCR(sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
+				createdTime := metav1.Now()
 				DeferCleanup(func() {
 					By("DeferCleanup: deleting the foreign-namespace StorageBasedRemediation")
 					cleanupForeignCR(ctx, foreignCR)
@@ -225,6 +226,14 @@ var _ = Describe("SBR Security - Namespace Boundary",
 					printCRYaml(ctx, sbrBoundaryGVK,
 						"Live foreign-namespace StorageBasedRemediation at teardown",
 						sbrparams.SBRBoundaryFakeNodeName, namespace.Name)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: dumping the SBR controller-manager log lines that mention the foreign CR")
+					printSBRManagerLogs(ctx, &createdTime, sbrparams.SBRBoundaryFakeNodeName)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: dumping the sbr-agent log lines that mention the foreign CR")
+					printSBRAgentLogs(ctx, &createdTime, sbrparams.SBRBoundaryFakeNodeName)
 				})
 
 				// Patching the selector is not synchronized with every
@@ -353,10 +362,12 @@ var _ = Describe("SBR Security - Namespace Boundary",
 				By("Creating a foreign-namespace StorageBasedRemediationConfig")
 
 				foreignConfig := buildSBRBoundaryConfigCR(namespace.Name)
-				// DeferCleanup runs LIFO: the dump executes first, then the
-				// CR delete (which waits for the object to be gone), then
-				// the cluster-scoped RBAC removal - after the config is gone
-				// a pre-fix controller can no longer recreate the bindings.
+				createdTime := metav1.Now()
+				// DeferCleanup runs LIFO: the manager log dump executes first,
+				// then the CR dump, then the CR delete (which waits for the
+				// object to be gone), then the cluster-scoped RBAC removal -
+				// after the config is gone a pre-fix controller can no longer
+				// recreate the bindings.
 				DeferCleanup(func() {
 					By("DeferCleanup: removing any agent RBAC a pre-fix build minted")
 					cleanupSBRBoundaryAgentRBAC(ctx, namespace.Name)
@@ -370,6 +381,10 @@ var _ = Describe("SBR Security - Namespace Boundary",
 					printCRYaml(ctx, sbrBoundaryConfigGVK,
 						"Live foreign-namespace StorageBasedRemediationConfig at teardown",
 						sbrparams.SBRBoundaryFakeConfigName, namespace.Name)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: dumping the SBR controller-manager log lines that mention the foreign config")
+					printSBRManagerLogs(ctx, &createdTime, sbrparams.SBRBoundaryFakeConfigName)
 				})
 
 				// Same stale-admission-cache retry as the remediation spec:
@@ -767,6 +782,127 @@ func printCRYaml(
 	}
 
 	GinkgoWriter.Printf("%s:\n%s\n", message, string(yamlBytes))
+}
+
+// printSBRManagerLogs dumps the controller-manager pod-log lines that
+// mention the foreign CR, fetched from every replica behind the deployment
+// and bounded to the moment just before the CR started being created. Only
+// the leader replica reconciles, but leadership can move mid-spec, so every
+// replica is checked and prefixed with its pod name. Like the CR YAML dump
+// this goes to GinkgoWriter: emitted on failure (or with
+// -ginkgo.always-emit-ginkgo-writer), quiet on pass. It is reporting
+// evidence only - the spec's assertions use the event and the CR invariants,
+// never these logs.
+func printSBRManagerLogs(ctx context.Context, createdTime *metav1.Time, crName string) {
+	sbrDeployment, err := deployment.Pull(
+		APIClient, sbrparams.OperatorDeploymentName, medik8sparams.OperatorNs)
+	if err != nil {
+		GinkgoWriter.Printf("controller logs: failed to pull the SBR deployment: %v\n", err)
+
+		return
+	}
+
+	podList := &corev1.PodList{}
+	if err := APIClient.List(ctx, podList,
+		client.InNamespace(medik8sparams.OperatorNs),
+		client.MatchingLabels(sbrDeployment.Definition.Spec.Selector.MatchLabels),
+	); err != nil {
+		GinkgoWriter.Printf("controller logs: failed to list SBR controller pods: %v\n", err)
+
+		return
+	}
+
+	for podIdx := range podList.Items {
+		pod := &podList.Items[podIdx]
+		logs, logErr := APIClient.CoreV1Interface.Pods(medik8sparams.OperatorNs).GetLogs(
+			pod.Name, &corev1.PodLogOptions{SinceTime: createdTime}).DoRaw(ctx)
+		if logErr != nil {
+			GinkgoWriter.Printf("controller logs: failed to get logs from pod %s: %v\n",
+				pod.Name, logErr)
+
+			continue
+		}
+
+		matching := filterLinesMentioningCR(string(logs), crName)
+		if matching == "" {
+			GinkgoWriter.Printf(
+				"controller logs: pod %s has no lines mentioning %q or untrusted-namespace handling\n",
+				pod.Name, crName)
+
+			continue
+		}
+
+		GinkgoWriter.Printf("SBR controller-manager %s, lines mentioning %q:\n%s\n",
+			pod.Name, crName, matching)
+	}
+}
+
+// printSBRAgentLogs dumps the sbr-agent pod-log lines that mention the
+// foreign CR from every agent pod cluster-wide. The gated remediation
+// reconciler - the only component that can positively acknowledge ignoring
+// a foreign StorageBasedRemediation - runs inside the agent, so these lines
+// are the primary evidence for the remediation spec; the manager's silence
+// (see printSBRManagerLogs) is by design, it never watches remediation CRs.
+// When no agent is running the helper says so explicitly, which doubles as
+// the in-log explanation of why the spec skipped the positive
+// acknowledgement. Reporting evidence only.
+func printSBRAgentLogs(ctx context.Context, createdTime *metav1.Time, crName string) {
+	podList := &corev1.PodList{}
+	if err := APIClient.List(ctx, podList,
+		client.MatchingLabels{sbrparams.SBRAgentDaemonSetAppLabelKey: sbrparams.SBRAgentName},
+	); err != nil {
+		GinkgoWriter.Printf("agent logs: failed to list sbr-agent pods: %v\n", err)
+
+		return
+	}
+
+	if len(podList.Items) == 0 {
+		GinkgoWriter.Printf(
+			"agent logs: no sbr-agent pods are running - nothing watches " +
+				"StorageBasedRemediation CRs on this cluster\n")
+
+		return
+	}
+
+	for podIdx := range podList.Items {
+		pod := &podList.Items[podIdx]
+		logs, logErr := APIClient.CoreV1Interface.Pods(pod.Namespace).GetLogs(
+			pod.Name, &corev1.PodLogOptions{SinceTime: createdTime}).DoRaw(ctx)
+		if logErr != nil {
+			GinkgoWriter.Printf("agent logs: failed to get logs from pod %s/%s: %v\n",
+				pod.Namespace, pod.Name, logErr)
+
+			continue
+		}
+
+		matching := filterLinesMentioningCR(string(logs), crName)
+		if matching == "" {
+			GinkgoWriter.Printf(
+				"agent logs: pod %s/%s has no lines mentioning %q or untrusted-namespace handling\n",
+				pod.Namespace, pod.Name, crName)
+
+			continue
+		}
+
+		GinkgoWriter.Printf("sbr-agent %s/%s, lines mentioning %q:\n%s\n",
+			pod.Namespace, pod.Name, crName, matching)
+	}
+}
+
+// filterLinesMentioningCR keeps the pod-log lines that mention the foreign
+// CR by name or any untrusted-namespace handling, mirroring the SNR boundary
+// suite's dump helper.
+func filterLinesMentioningCR(logs, crName string) string {
+	var matching []string
+
+	for line := range strings.SplitSeq(logs, "\n") {
+		if strings.Contains(line, crName) ||
+			strings.Contains(strings.ToLower(line), "untrusted") {
+			matching = append(matching, line)
+		}
+	}
+
+	return strings.Join(matching, "\n")
 }
 
 // bypassSBRWebhookForNamespace temporarily changes the namespace selector of
