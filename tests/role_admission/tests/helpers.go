@@ -66,6 +66,13 @@ type boundaryOperator struct {
 	remediationTaintKeys []string
 }
 
+// sbrAgentAvailable records whether the sbr-agent DaemonSet (which hosts the
+// StorageBasedRemediation reconciler and its trusted-namespace gate) is
+// Running on this cluster. It is probed once in BeforeAll by
+// ensureSBRAgentRunning; when false the SBR leg falls back to the
+// manager-side StorageBasedRemediationConfig boundary, which runs everywhere.
+var sbrAgentAvailable bool
+
 // boundaryOperators returns the four remediation operators the boundary specs
 // cycle through, one at a time. The operator facts come from
 // roleadmissionparams, which duplicates the operator params packages
@@ -73,6 +80,43 @@ type boundaryOperator struct {
 // internal-package rule blocks importing them from another suite -- keep them
 // in sync.
 func boundaryOperators() []boundaryOperator {
+	// The StorageBasedRemediation reconciler -- and its gate -- does
+	// NOT run in the controller-manager (cmd/main.go registers only
+	// the StorageBasedRemediationConfig controller there); it runs in
+	// the sbr-agent DaemonSet (cmd/sbr-agent), which the config
+	// controller creates only when a StorageBasedRemediationConfig CR
+	// exists. Every agent pod watches StorageBasedRemediation CRs
+	// cluster-wide, so every agent logs the denial.
+	sbr := boundaryOperator{
+		name:           "SBR",
+		kind:           "StorageBasedRemediation",
+		group:          roleadmissionparams.SBRCRDGroup,
+		deploymentName: roleadmissionparams.SBROperatorDeploymentName,
+		logSourcePodLabels: map[string]string{
+			roleadmissionparams.SBRAgentLabelKey: roleadmissionparams.SBRAgentLabelValue,
+		},
+		spec:            nil,
+		denialLogMarker: "Ignoring StorageBasedRemediation in untrusted namespace",
+		// SBR fences through storage; it does not taint the node.
+		remediationTaintKeys: nil,
+	}
+	if !sbrAgentAvailable {
+		// No sbr-agent can roll on this cluster (no RWX-capable
+		// StorageClass, and no pre-existing agent): the SBR operator's
+		// config controller refuses to create the agent DaemonSet without
+		// shared storage, so StorageBasedRemediation CRs have no controller
+		// at all and their boundary is vacuously enforced. The
+		// StorageBasedRemediationConfig controller in the manager carries
+		// the same trusted-namespace gate and runs on every cluster: a
+		// foreign StorageBasedRemediationConfig would otherwise make the
+		// manager create PVCs, RBAC and DaemonSets in the tenant namespace.
+		// Test that manager-side gate instead of failing the whole suite.
+		sbr.kind = "StorageBasedRemediationConfig"
+		sbr.logSourcePodLabels = nil
+		sbr.spec = map[string]interface{}{"sharedStorageClass": "boundary-fallback"}
+		sbr.denialLogMarker = "Ignoring StorageBasedRemediationConfig in untrusted namespace"
+	}
+
 	return []boundaryOperator{
 		{
 			name:           "FAR",
@@ -108,26 +152,7 @@ func boundaryOperators() []boundaryOperator {
 				roleadmissionparams.SelfNodeRemediationTaintKey,
 			},
 		},
-		{
-			name:           "SBR",
-			kind:           "StorageBasedRemediation",
-			group:          roleadmissionparams.SBRCRDGroup,
-			deploymentName: roleadmissionparams.SBROperatorDeploymentName,
-			// The StorageBasedRemediation reconciler -- and its gate -- does
-			// NOT run in the controller-manager (cmd/main.go registers only
-			// the StorageBasedRemediationConfig controller there); it runs in
-			// the sbr-agent DaemonSet (cmd/sbr-agent), which the config
-			// controller creates only when a StorageBasedRemediationConfig CR
-			// exists. Every agent pod watches StorageBasedRemediation CRs
-			// cluster-wide, so every agent logs the denial.
-			logSourcePodLabels: map[string]string{
-				roleadmissionparams.SBRAgentLabelKey: roleadmissionparams.SBRAgentLabelValue,
-			},
-			spec:            nil,
-			denialLogMarker: "Ignoring StorageBasedRemediation in untrusted namespace",
-			// SBR fences through storage; it does not taint the node.
-			remediationTaintKeys: nil,
-		},
+		sbr,
 		{
 			name:            "MDR",
 			kind:            "MachineDeletionRemediation",
@@ -721,6 +746,7 @@ func repairLeftoverSBRC(ctx context.Context, sbrcList *unstructured.Unstructured
 // rejects the config without it.
 func ensureSBRAgentRunning(ctx context.Context) {
 	if running := sbrAgentPodsRunning(ctx); running > 0 {
+		sbrAgentAvailable = true
 		GinkgoWriter.Printf("sbr-agent: %d pods already Running and Ready, no setup needed\n", running)
 
 		return
@@ -733,8 +759,19 @@ func ensureSBRAgentRunning(ctx context.Context) {
 
 	if len(sbrcList.Items) == 0 {
 		sharedStorageClass, scErr := findRWXStorageClass(ctx)
-		Expect(scErr).ToNot(HaveOccurred(),
-			"cannot create a working StorageBasedRemediationConfig on this cluster")
+		if scErr != nil {
+			// No RWX-capable StorageClass and no running agent: the SBR
+			// operator cannot deploy the sbr-agent on this cluster at all,
+			// so the StorageBasedRemediation leg is vacuously enforced
+			// (nothing watches those CRs). Do not fail the whole suite --
+			// boundaryOperators() falls back to the manager-side
+			// StorageBasedRemediationConfig gate, which runs everywhere.
+			sbrAgentAvailable = false
+			GinkgoWriter.Printf("sbr-agent: %v\nsbr-agent: falling back to the manager-side "+
+				"StorageBasedRemediationConfig boundary for the SBR leg\n", scErr)
+
+			return
+		}
 
 		By("Creating the default StorageBasedRemediationConfig so the sbr-agent DaemonSet rolls")
 
@@ -784,6 +821,7 @@ func ensureSBRAgentRunning(ctx context.Context) {
 				"the config's status conditions and the controller-manager logs in %s",
 			roleadmissionparams.SBRAgentRolloutTimeout, medik8sparams.OperatorNs)
 
+	sbrAgentAvailable = true
 	GinkgoWriter.Printf("sbr-agent: %d pods Running and Ready\n", sbrAgentPodsRunning(ctx))
 }
 
