@@ -30,13 +30,22 @@ import (
 
 // buildSNRCR builds an unstructured SNR custom resource of the given kind.
 func buildSNRCR(kind, name string, spec map[string]interface{}) *unstructured.Unstructured {
+	return buildSNRCRInNamespace(kind, name, spec, medik8sparams.OperatorNs)
+}
+
+// buildSNRCRInNamespace builds an unstructured SNR custom resource in the
+// given namespace. The namespace-scoped authorization boundary is the
+// behaviour under test, so callers must be able to choose it explicitly.
+func buildSNRCRInNamespace(
+	kind, name string, spec map[string]interface{}, namespace string,
+) *unstructured.Unstructured {
 	resource := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": snrparams.CRDGroup + "/" + snrparams.CRDVersion,
 			"kind":       kind,
 			"metadata": map[string]interface{}{
 				"name":      name,
-				"namespace": medik8sparams.OperatorNs,
+				"namespace": namespace,
 			},
 		},
 	}
