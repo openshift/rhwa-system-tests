@@ -85,3 +85,21 @@ operator whose CR was just created is the regression signal. Complement it
 with `tools/watch/snr-watch.sh --loop` for cluster state (foreign-namespace
 CRs, and the real target staying Ready); run `tools/node-preflight.sh` first
 to confirm the cluster is healthy.
+
+### SBR without RWX shared storage
+
+The SBR remediation reconciler runs in the `sbr-agent` DaemonSet, which the
+operator only deploys when a `StorageBasedRemediationConfig` exists **and**
+its shared-storage PVC can bind — the config controller refuses to create the
+DaemonSet without an RWX-capable StorageClass. On clusters that have no RWX
+storage (for example IBM ROKS with VPC block classes only) the agent cannot
+roll, so `StorageBasedRemediation` CRs have no controller at all and their
+boundary is vacuously enforced.
+
+Rather than failing the whole suite there, the SBR leg falls back to the
+**manager-side** `StorageBasedRemediationConfig` boundary: the config
+controller in the controller-manager carries the same trusted-namespace gate
+and runs on every cluster, and a foreign config would otherwise make the
+manager create PVCs, RBAC and DaemonSets inside the tenant namespace. On
+clusters with RWX storage (or a pre-deployed agent) the full agent-side
+`StorageBasedRemediation` leg runs as before.
