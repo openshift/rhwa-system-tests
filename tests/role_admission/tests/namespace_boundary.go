@@ -47,6 +47,18 @@ var _ = Describe("Workload Availability Security - Trusted Namespace Boundary",
 				Expect(operatorDeployment.IsReady(medik8sparams.DefaultTimeout)).To(BeTrue(),
 					"%s deployment is not Ready", operator.name)
 			}
+
+			// SBR's StorageBasedRemediation reconciler runs in the sbr-agent
+			// DaemonSet, not in its controller-manager, and that DaemonSet
+			// exists only while a StorageBasedRemediationConfig CR does. The
+			// deployment check above proves the operator is up; this proves
+			// the remediation controller it is supposed to test is too --
+			// creating the default StorageBasedRemediationConfig (deleted in
+			// cleanup) when the cluster has none.
+			By("Ensuring the sbr-agent DaemonSet pods are Running " +
+				"(the SBR remediation controller runs there, not in the controller-manager)")
+
+			ensureSBRAgentRunning(ctx)
 		})
 
 		It("Verify the FAR, SNR, SBR and MDR controllers ignore remediation CRs "+

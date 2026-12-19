@@ -20,6 +20,7 @@ import (
 	"github.com/medik8s/system-tests/tests/role_admission/internal/roleadmissionparams"
 
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -44,8 +45,16 @@ type boundaryOperator struct {
 	// group is the CR's API group.
 	group string
 	// deploymentName is the operator's controller-manager deployment in the
-	// operator namespace, used to find the pods whose logs carry the denial.
+	// operator namespace, used to find the pods whose logs carry the denial
+	// when logSourcePodLabels is nil.
 	deploymentName string
+	// logSourcePodLabels, when set, selects the pods whose logs carry the
+	// denial line directly by label. It is needed when the operator's
+	// remediation reconciler does not run in its controller-manager
+	// Deployment -- SBR runs its StorageBasedRemediation reconciler in the
+	// sbr-agent DaemonSet (cmd/sbr-agent), so the denial comes from the
+	// agent pods. nil means the deploymentName selector is the log source.
+	logSourcePodLabels map[string]string
 	// spec is the minimal CR spec the API server accepts against the CRD
 	// schema; nil when the kind has no required spec fields.
 	spec map[string]interface{}
@@ -100,10 +109,20 @@ func boundaryOperators() []boundaryOperator {
 			},
 		},
 		{
-			name:            "SBR",
-			kind:            "StorageBasedRemediation",
-			group:           roleadmissionparams.SBRCRDGroup,
-			deploymentName:  roleadmissionparams.SBROperatorDeploymentName,
+			name:           "SBR",
+			kind:           "StorageBasedRemediation",
+			group:          roleadmissionparams.SBRCRDGroup,
+			deploymentName: roleadmissionparams.SBROperatorDeploymentName,
+			// The StorageBasedRemediation reconciler -- and its gate -- does
+			// NOT run in the controller-manager (cmd/main.go registers only
+			// the StorageBasedRemediationConfig controller there); it runs in
+			// the sbr-agent DaemonSet (cmd/sbr-agent), which the config
+			// controller creates only when a StorageBasedRemediationConfig CR
+			// exists. Every agent pod watches StorageBasedRemediation CRs
+			// cluster-wide, so every agent logs the denial.
+			logSourcePodLabels: map[string]string{
+				roleadmissionparams.SBRAgentLabelKey: roleadmissionparams.SBRAgentLabelValue,
+			},
 			spec:            nil,
 			denialLogMarker: "Ignoring StorageBasedRemediation in untrusted namespace",
 			// SBR fences through storage; it does not taint the node.
@@ -468,21 +487,36 @@ func printBoundaryControllerLogs(
 	}
 }
 
-// listBoundaryOperatorPods returns the names of the pods behind one
-// operator's controller-manager deployment.
+// listBoundaryOperatorPods returns the names of the pods whose logs carry the
+// operator's denial line: the pods selected by logSourcePodLabels when set,
+// otherwise every pod behind the controller-manager Deployment. Only the
+// leader replica reconciles in a multi-replica Deployment (but leadership can
+// move mid-spec), and for SBR every agent pod watches the CR, so all pods are
+// returned either way.
 func listBoundaryOperatorPods(ctx context.Context, operator boundaryOperator) ([]string, error) {
-	operatorDeployment, err := deployment.Pull(
-		APIClient, operator.deploymentName, medik8sparams.OperatorNs)
-	if err != nil {
-		return nil, fmt.Errorf("failed to pull the %s deployment: %w", operator.name, err)
-	}
-
 	podList := &corev1.PodList{}
-	if err := APIClient.List(ctx, podList,
-		client.InNamespace(medik8sparams.OperatorNs),
-		client.MatchingLabels(operatorDeployment.Definition.Spec.Selector.MatchLabels),
-	); err != nil {
-		return nil, fmt.Errorf("failed to list %s controller pods: %w", operator.name, err)
+
+	if operator.logSourcePodLabels != nil {
+		if err := APIClient.List(ctx, podList,
+			client.InNamespace(medik8sparams.OperatorNs),
+			client.MatchingLabels(operator.logSourcePodLabels),
+		); err != nil {
+			return nil, fmt.Errorf("failed to list %s pods by label %v: %w",
+				operator.name, operator.logSourcePodLabels, err)
+		}
+	} else {
+		operatorDeployment, err := deployment.Pull(
+			APIClient, operator.deploymentName, medik8sparams.OperatorNs)
+		if err != nil {
+			return nil, fmt.Errorf("failed to pull the %s deployment: %w", operator.name, err)
+		}
+
+		if err := APIClient.List(ctx, podList,
+			client.InNamespace(medik8sparams.OperatorNs),
+			client.MatchingLabels(operatorDeployment.Definition.Spec.Selector.MatchLabels),
+		); err != nil {
+			return nil, fmt.Errorf("failed to list %s controller pods: %w", operator.name, err)
+		}
 	}
 
 	names := make([]string, 0, len(podList.Items))
@@ -491,6 +525,281 @@ func listBoundaryOperatorPods(ctx context.Context, operator boundaryOperator) ([
 	}
 
 	return names, nil
+}
+
+// sbrcGVK is the GroupVersionKind for StorageBasedRemediationConfig CRs.
+func sbrcGVK() schema.GroupVersionKind {
+	return schema.GroupVersionKind{
+		Group:   roleadmissionparams.SBRCRDGroup,
+		Version: roleadmissionparams.BoundaryCRDVersion,
+		Kind:    "StorageBasedRemediationConfig",
+	}
+}
+
+// sbrcListGVK is the GroupVersionKind for StorageBasedRemediationConfig lists.
+func sbrcListGVK() schema.GroupVersionKind {
+	return schema.GroupVersionKind{
+		Group:   roleadmissionparams.SBRCRDGroup,
+		Version: roleadmissionparams.BoundaryCRDVersion,
+		Kind:    "StorageBasedRemediationConfigList",
+	}
+}
+
+// sbrAgentPodsRunning returns how many sbr-agent DaemonSet pods are Running
+// with at least one Ready container.
+func sbrAgentPodsRunning(ctx context.Context) int {
+	podList := &corev1.PodList{}
+	if err := APIClient.List(ctx, podList,
+		client.InNamespace(medik8sparams.OperatorNs),
+		client.MatchingLabels{
+			roleadmissionparams.SBRAgentLabelKey: roleadmissionparams.SBRAgentLabelValue,
+		},
+	); err != nil {
+		return 0
+	}
+
+	running := 0
+
+	for podIdx := range podList.Items {
+		pod := &podList.Items[podIdx]
+		if pod.Status.Phase != corev1.PodRunning {
+			continue
+		}
+
+		for csIdx := range pod.Status.ContainerStatuses {
+			if pod.Status.ContainerStatuses[csIdx].Ready {
+				running++
+
+				break
+			}
+		}
+	}
+
+	return running
+}
+
+// findRWXStorageClass returns the name of the first StorageClass whose
+// provisioner is known to support ReadWriteMany (or whose name contains
+// "nfs"), mirroring the SBR operator's own e2e discovery. SBR's fs mode
+// requires shared storage: without spec.sharedStorageClass the config
+// controller fails with "no shared storage configured" before ever creating
+// the sbr-agent DaemonSet.
+func findRWXStorageClass(ctx context.Context) (string, error) {
+	compatible := make(map[string]bool, len(roleadmissionparams.RWXCompatibleProvisioners))
+	for _, provisioner := range roleadmissionparams.RWXCompatibleProvisioners {
+		compatible[provisioner] = true
+	}
+
+	storageClasses := &storagev1.StorageClassList{}
+	if err := APIClient.List(ctx, storageClasses); err != nil {
+		return "", fmt.Errorf("failed to list StorageClasses: %w", err)
+	}
+
+	for scIdx := range storageClasses.Items {
+		sc := &storageClasses.Items[scIdx]
+		if compatible[sc.Provisioner] || strings.Contains(sc.Name, "nfs") {
+			GinkgoWriter.Printf("sbr-agent: using RWX-compatible StorageClass %s (provisioner %s)\n",
+				sc.Name, sc.Provisioner)
+
+			return sc.Name, nil
+		}
+	}
+
+	return "", fmt.Errorf(
+		"no RWX-compatible StorageClass found: SBR's fs mode requires shared storage, " +
+			"and without spec.sharedStorageClass the config controller fails with " +
+			"\"no shared storage configured\" before creating the sbr-agent DaemonSet")
+}
+
+// deferSBRCleanup registers the suite-level cleanup for the default
+// StorageBasedRemediationConfig the specs created: delete it and wait until
+// it is gone, which tears down the sbr-agent DaemonSet it rolled.
+// DeferCleanup runs LIFO and this is registered in BeforeAll, before any
+// spec's cleanups, so the config (and its DaemonSet) lives until both specs
+// have finished.
+func deferSBRCleanup(ctx context.Context) {
+	DeferCleanup(func() {
+		By("DeferCleanup: deleting the StorageBasedRemediationConfig created by the boundary specs")
+
+		current := &unstructured.Unstructured{}
+		current.SetGroupVersionKind(sbrcGVK())
+		current.SetName(roleadmissionparams.DefaultSBRCName)
+		current.SetNamespace(medik8sparams.OperatorNs)
+
+		if err := APIClient.Delete(ctx, current); err != nil && !k8serrors.IsNotFound(err) {
+			GinkgoWriter.Printf("WARNING: failed to delete StorageBasedRemediationConfig %s/%s: %v\n",
+				medik8sparams.OperatorNs, roleadmissionparams.DefaultSBRCName, err)
+
+			return
+		}
+
+		Eventually(func() bool {
+			live := &unstructured.Unstructured{}
+			live.SetGroupVersionKind(sbrcGVK())
+
+			return k8serrors.IsNotFound(APIClient.Get(ctx, client.ObjectKey{
+				Name:      roleadmissionparams.DefaultSBRCName,
+				Namespace: medik8sparams.OperatorNs,
+			}, live))
+		}, roleadmissionparams.RemediationCRDeletionTimeout, roleadmissionparams.DefaultPollInterval).
+			Should(BeTrue(),
+				"StorageBasedRemediationConfig %s/%s must be deleted during cleanup",
+				medik8sparams.OperatorNs, roleadmissionparams.DefaultSBRCName)
+	})
+}
+
+// repairLeftoverSBRC brings a config named DefaultSBRCName that cannot roll
+// back to the specs' canonical spec. It only runs when no sbr-agent pod is
+// Running, and only on the specs' own config name: a leftover from an
+// earlier (aborted or older) run of these specs cannot start -- without the
+// shared storage class the config controller fails with "no shared storage
+// configured" before creating the DaemonSet, and without detect-only the
+// agent crash-loops on the watchdog the SNR agent already holds. Configs
+// under any other name are left untouched; they are mid-rollout or degraded,
+// not the specs' own.
+func repairLeftoverSBRC(ctx context.Context, sbrcList *unstructured.UnstructuredList) {
+	for sbrcIdx := range sbrcList.Items {
+		sbrc := sbrcList.Items[sbrcIdx].DeepCopy()
+		if sbrc.GetName() != roleadmissionparams.DefaultSBRCName {
+			continue
+		}
+
+		needsRepair := false
+
+		shared, sharedFound, nestedErr := unstructured.NestedString(
+			sbrc.Object, "spec", "sharedStorageClass")
+		if nestedErr != nil || !sharedFound || shared == "" {
+			needsRepair = true
+		}
+
+		mode, modeFound, modeErr := unstructured.NestedString(
+			sbrc.Object, "spec", "detectOnlyMode")
+		if modeErr != nil || !modeFound || mode == "" {
+			needsRepair = true
+		}
+
+		if !needsRepair {
+			continue
+		}
+
+		sharedStorageClass, scErr := findRWXStorageClass(ctx)
+		Expect(scErr).ToNot(HaveOccurred(),
+			"cannot repair StorageBasedRemediationConfig %s/%s on this cluster",
+			sbrc.GetNamespace(), sbrc.GetName())
+
+		By(fmt.Sprintf(
+			"Repairing leftover StorageBasedRemediationConfig %s/%s: setting "+
+				"sharedStorageClass to %s and detectOnlyMode to %s",
+			sbrc.GetNamespace(), sbrc.GetName(),
+			sharedStorageClass, roleadmissionparams.DefaultSBRCDetectOnlyMode))
+		Expect(unstructured.SetNestedField(
+			sbrc.Object, sharedStorageClass, "spec", "sharedStorageClass")).To(Succeed())
+		Expect(unstructured.SetNestedField(
+			sbrc.Object, roleadmissionparams.DefaultSBRCDetectOnlyMode,
+			"spec", "detectOnlyMode")).To(Succeed())
+		Expect(APIClient.Update(ctx, sbrc)).To(Succeed(),
+			"Failed to repair StorageBasedRemediationConfig %s/%s",
+			sbrc.GetNamespace(), sbrc.GetName())
+		printUnstructuredYaml("Repaired StorageBasedRemediationConfig", sbrc)
+
+		break
+	}
+}
+
+// ensureSBRAgentRunning proves the SBR remediation controller is deployed
+// before the specs rely on it, creating the default
+// StorageBasedRemediationConfig when the cluster has none. The
+// StorageBasedRemediation reconciler -- with its trusted-namespace gate --
+// runs in the sbr-agent DaemonSet (cmd/sbr-agent), which the config
+// controller creates only when an SBRC exists; without it no SBR component
+// watches StorageBasedRemediation CRs at all and the SBR leg would wait
+// forever for a denial that no controller can log. The config created here
+// points spec.sharedStorageClass at an RWX-compatible StorageClass (fs mode
+// requires it) and is deleted in cleanup. A pre-existing config is left
+// untouched unless it cannot roll because it is missing the shared storage
+// class -- exactly that one field is then repaired, since the controller
+// rejects the config without it.
+func ensureSBRAgentRunning(ctx context.Context) {
+	if running := sbrAgentPodsRunning(ctx); running > 0 {
+		GinkgoWriter.Printf("sbr-agent: %d pods already Running and Ready, no setup needed\n", running)
+
+		return
+	}
+
+	sbrcList := &unstructured.UnstructuredList{}
+	sbrcList.SetGroupVersionKind(sbrcListGVK())
+	err := APIClient.List(ctx, sbrcList, client.InNamespace(medik8sparams.OperatorNs))
+	Expect(err).ToNot(HaveOccurred(), "failed to list StorageBasedRemediationConfigs")
+
+	if len(sbrcList.Items) == 0 {
+		sharedStorageClass, scErr := findRWXStorageClass(ctx)
+		Expect(scErr).ToNot(HaveOccurred(),
+			"cannot create a working StorageBasedRemediationConfig on this cluster")
+
+		By("Creating the default StorageBasedRemediationConfig so the sbr-agent DaemonSet rolls")
+
+		sbrc := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": roleadmissionparams.SBRCRDGroup + "/" +
+					roleadmissionparams.BoundaryCRDVersion,
+				"kind": "StorageBasedRemediationConfig",
+				"metadata": map[string]interface{}{
+					"name":      roleadmissionparams.DefaultSBRCName,
+					"namespace": medik8sparams.OperatorNs,
+				},
+				// Only the shared storage class and detect-only mode are
+				// set: the watchdog path is defaulted by the CRD and the
+				// controller auto-detects the storage backend from the
+				// class. Detect-only keeps the agent's
+				// StorageBasedRemediation controller running (the component
+				// under test) while disarming the watchdog pre-flight check,
+				// which would otherwise fail with "device or resource busy"
+				// on nodes where the SNR agent holds /dev/watchdog.
+				"spec": map[string]interface{}{
+					"sharedStorageClass": sharedStorageClass,
+					"detectOnlyMode":     roleadmissionparams.DefaultSBRCDetectOnlyMode,
+				},
+			},
+		}
+		Expect(APIClient.Create(ctx, sbrc)).To(Succeed(),
+			"Failed to create the default StorageBasedRemediationConfig %s/%s",
+			medik8sparams.OperatorNs, roleadmissionparams.DefaultSBRCName)
+		printUnstructuredYaml("Created StorageBasedRemediationConfig", sbrc)
+		deferSBRCleanup(ctx)
+	} else {
+		repairLeftoverSBRC(ctx, sbrcList)
+
+		By("Waiting for the existing StorageBasedRemediationConfig to roll the sbr-agent DaemonSet")
+	}
+
+	By("Waiting for the sbr-agent DaemonSet pods to be Running and Ready")
+
+	Eventually(func() int {
+		return sbrAgentPodsRunning(ctx)
+	}, roleadmissionparams.SBRAgentRolloutTimeout, roleadmissionparams.DefaultPollInterval).
+		Should(BeNumerically(">", 0),
+			"no sbr-agent DaemonSet pod became Running and Ready within %s. The SBR "+
+				"StorageBasedRemediation reconciler runs in the sbr-agent DaemonSet, which "+
+				"the config controller rolls from a StorageBasedRemediationConfig. Inspect "+
+				"the config's status conditions and the controller-manager logs in %s",
+			roleadmissionparams.SBRAgentRolloutTimeout, medik8sparams.OperatorNs)
+
+	GinkgoWriter.Printf("sbr-agent: %d pods Running and Ready\n", sbrAgentPodsRunning(ctx))
+}
+
+// printUnstructuredYaml dumps an unstructured object as YAML through
+// GinkgoWriter, so a failed run's output shows exactly what the specs
+// created. GinkgoWriter emits on failure (or with
+// -ginkgo.always-emit-ginkgo-writer), so a passing run stays quiet.
+func printUnstructuredYaml(message string, obj *unstructured.Unstructured) {
+	yamlBytes, err := yaml.Marshal(obj.Object)
+	if err != nil {
+		GinkgoWriter.Printf("%s: failed to marshal: %v\n", message, err)
+
+		return
+	}
+
+	GinkgoWriter.Printf("%s:\n%s\n", message, string(yamlBytes))
 }
 
 // deleteBoundaryCR deletes the named CR and waits until it is gone. It is

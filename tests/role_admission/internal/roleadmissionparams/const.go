@@ -42,6 +42,42 @@ const (
 	// MDROperatorDeploymentName is the MDR controller-manager deployment name.
 	MDROperatorDeploymentName = "machine-deletion-remediation-controller-manager"
 
+	// SBRAgentLabelKey is the label key carried by every sbr-agent DaemonSet
+	// pod, shared across all StorageBasedRemediationConfig instances. The SBR
+	// StorageBasedRemediation reconciler -- the one with the
+	// trusted-namespace gate -- runs in the agent (cmd/sbr-agent), NOT in
+	// the controller-manager; the config controller creates the DaemonSet
+	// only when a StorageBasedRemediationConfig CR exists. Note the pods
+	// carry app=sbr-agent, not app.kubernetes.io/name=sbr-agent.
+	SBRAgentLabelKey = "app"
+	// SBRAgentLabelValue is the label value that selects sbr-agent pods.
+	SBRAgentLabelValue = "sbr-agent"
+
+	// DefaultSBRCName is the name the boundary specs give the
+	// StorageBasedRemediationConfig they create when the cluster has none.
+	// The resulting DaemonSet is named sbr-agent-<DefaultSBRCName>. A
+	// pre-existing StorageBasedRemediationConfig is left untouched unless it
+	// cannot roll (see ensureSBRAgentRunning).
+	DefaultSBRCName = "config"
+
+	// DefaultSBRCDetectOnlyMode is the detectOnlyMode the specs set on the
+	// StorageBasedRemediationConfig they create. Detect-only disarms all
+	// remediation -- the watchdog pre-flight check is skipped and no fence
+	// is ever written -- while the agent still runs its
+	// StorageBasedRemediation controller, which is all the boundary specs
+	// need: the trusted-namespace gate and its denial line run in the
+	// controller, before any remediation logic. It also lets the agent
+	// coexist with SNR on the same nodes, since the SNR agent holds
+	// /dev/watchdog open: with the check armed the SBR agent fails with
+	// "device or resource busy" and its pods crash-loop.
+	DefaultSBRCDetectOnlyMode = "Enabled"
+
+	// SBRAgentRolloutTimeout bounds the wait for the sbr-agent DaemonSet to
+	// roll after the specs create the default StorageBasedRemediationConfig:
+	// the config controller first runs a device-init job, then creates the
+	// DaemonSet, and every node must pull the agent image.
+	SBRAgentRolloutTimeout = 15 * time.Minute
+
 	// --- Namespace boundary (trusted namespaces) constants ---.
 
 	// NamespaceBoundaryDenialLogTimeout bounds the wait for a controller's

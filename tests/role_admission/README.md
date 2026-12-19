@@ -40,6 +40,18 @@ Full specification: [docs/TESTCASES/rhwa-2453.md](../../docs/TESTCASES/rhwa-2453
 - **Operators**: FAR, SNR, SBR and MDR candidate builds containing the
   controller-side trusted-namespace gate, all installed in
   `openshift-workload-availability`
+- **SBR setup is self-provisioned**: SBR's remediation controller runs in the
+  **sbr-agent DaemonSet**, not its controller-manager, and that DaemonSet only
+  exists while a `StorageBasedRemediationConfig` CR does. When no agent pods
+  are Running, `BeforeAll` creates the default SBRC with
+  `spec.sharedStorageClass` set to the first RWX-compatible StorageClass it
+  finds (fs mode requires shared storage) and `spec.detectOnlyMode: Enabled`
+  (the agent keeps watching `StorageBasedRemediation` CRs — all the specs
+  need — but skips the watchdog pre-flight check, which SNR's agent would
+  otherwise hold busy on the same nodes), waits up to 15 minutes for the
+  DaemonSet to roll, and deletes the config in cleanup; a pre-existing config
+  named `config` that cannot roll (a leftover from an aborted run) is
+  repaired to exactly these two fields.
 - **Cluster**: spec 1 any topology (targets a fake node); spec 2 needs 3+
   Ready masters
 - **Environment**: connected or disconnected; no NHC, SSH or storage needed

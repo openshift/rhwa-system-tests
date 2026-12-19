@@ -121,6 +121,14 @@ are resolved once at startup; a controller pod that restarts mid-run stops
 being followed, so re-run the script if that happens. An operator whose
 Deployment is missing (not installed) is reported, not silently skipped.
 
+SBR is special: its `StorageBasedRemediation` reconciler — the component with
+the gate — does not run in the controller-manager at all; it runs in the
+**sbr-agent DaemonSet**, which the SBR config controller creates only when a
+`StorageBasedRemediationConfig` CR exists. The agent pods are tailed too,
+prefixed `[sbr-agent]`; when no agent DaemonSet exists the tool says so,
+because then no SBR component watches `StorageBasedRemediation` CRs and no
+denial can ever be logged.
+
 Requires `oc`, `grep` and `awk`; runs on Fedora Linux and macOS (bash 3.2)
 alike. `MEDIK8S_WATCH_NS` overrides the namespace.
 

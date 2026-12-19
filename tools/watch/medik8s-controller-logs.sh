@@ -7,7 +7,7 @@
 #
 #   [snr] ... Ignoring SelfNodeRemediation in untrusted namespace namespace=... name=...
 #   [far] ... Ignoring FenceAgentsRemediation in untrusted namespace namespace=... name=...
-#   [sbr] ... Ignoring StorageBasedRemediation in untrusted namespace namespace=... name=...
+#   [sbr-agent] ... Ignoring StorageBasedRemediation in untrusted namespace namespace=... name=...
 #   [mdr] ... Ignoring MachineDeletionRemediation in untrusted namespace namespace=... name=...
 #
 #   tools/watch/medik8s-controller-logs.sh                     # far snr sbr mdr, denials only
@@ -33,6 +33,14 @@
 # replicas, only the leader reconciles, and leadership can move mid-run --
 # `oc logs deploy/x` follows a single pod and can silently miss the replica
 # that logged the line you are looking for.
+#
+# SBR is special: its StorageBasedRemediation reconciler -- the component with
+# the gate -- does NOT run in the controller-manager Deployment. It runs in
+# the sbr-agent DaemonSet (cmd/sbr-agent), which the SBR config controller
+# creates only when a StorageBasedRemediationConfig CR exists. So for `sbr`
+# the agent pods are tailed too, prefixed [sbr-agent]; if no agent DaemonSet
+# exists the tool says so, because then no SBR component watches
+# StorageBasedRemediation CRs at all and no denial can ever be logged.
 #
 # Pods are resolved once at startup. A controller pod that restarts mid-run
 # stops being followed (its old pod is gone); re-run the script if that
@@ -223,6 +231,29 @@ $pods
 EOF
 }
 
+# watch_sbr_agent follows the sbr-agent DaemonSet pods -- the only SBR
+# component that runs the StorageBasedRemediation reconciler and its gate.
+# Every agent pod watches StorageBasedRemediation CRs cluster-wide, so every
+# agent logs the denial.
+watch_sbr_agent() {
+	pods="$(oc get pods -n "$NS" -l 'app=sbr-agent' \
+		--no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null)"
+	if [ -z "$pods" ]; then
+		echo "[sbr-agent] no sbr-agent DaemonSet pods found: no StorageBasedRemediationConfig exists, so no SBR remediation controller is running"
+		return
+	fi
+
+	while IFS= read -r pod; do
+		[ -n "$pod" ] || continue
+		oc logs -n "$NS" "pod/$pod" -f --since="$since" --all-containers=true --prefix 2>&1 |
+			filter_for |
+			awk -v p="sbr-agent" '{ print "[" p "] " $0; fflush() }' &
+		pids="$pids $!"
+	done <<EOF
+$pods
+EOF
+}
+
 # Cycle the operators one at a time, deduplicated, in a stable order, so the
 # startup lines and the tail order match the documented default.
 seen=""
@@ -236,6 +267,7 @@ for op in far mdr nhc nmo sbr snr; do
 	esac
 	seen="$seen $op"
 	watch_one "$(deployment_for "$op")" "$op"
+	[ "$op" = "sbr" ] && watch_sbr_agent
 done
 
 if [ -z "$pids" ]; then
