@@ -18,7 +18,8 @@ for the person running the test, not for the test itself.
 | ------ | ------- | ----------- |
 | [`snr-watch.sh`](snr-watch.sh) | Nodes (`Ready`, cordon, boot ID, taint keys), `SelfNodeRemediation` and `NodeHealthCheck` CRs, the live `minPeersForRemediation`, and the agent pods with their ages | [`rhwa-1972`](../../docs/TESTCASES/rhwa-1972.md) — suits any destructive SNR spec |
 | [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and acceptance and OOS confirmation times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
-| [`medik8s-webhook-logs.sh`](medik8s-webhook-logs.sh) | Live controller-manager logs for any medik8s operator, filtered to webhook/admission lines | [`rhwa-pr-411`](../../docs/TESTCASES/rhwa-pr-411.md) — the only live signal for an admission webhook *rejection*, since a denied create leaves no CR and no Event |
+| [`medik8s-controller-logs.sh`](medik8s-controller-logs.sh) | Live controller-manager logs for the remediation operators (FAR, SNR, SBR, MDR by default), filtered to the trusted-namespace gate's `Ignoring <Kind> in untrusted namespace` denial lines | [`rhwa-2453`](../../docs/TESTCASES/rhwa-2453.md) — the live signal that a controller *ignored* a foreign-namespace CR |
+| [`medik8s-webhook-logs.sh`](medik8s-webhook-logs.sh) | Live controller-manager logs for any medik8s operator, filtered to webhook/admission lines, plus the kube-apiserver audit log | [`rhwa-pr-411`](../../docs/TESTCASES/rhwa-pr-411.md) — the only live signal for an admission webhook *rejection*, since a denied create leaves no CR and no Event |
 
 ## `snr-watch.sh`
 
@@ -84,6 +85,44 @@ During release, the ownership annotation disappears and the pending condition cl
 
 The script marks changed lines with `*`. Missing fields appear as `<unset>`, and failed API reads have explicit messages.
 The display provides diagnostics. It cannot establish that a transient CR or taint never existed between reads.
+
+## `medik8s-controller-logs.sh`
+
+```bash
+tools/watch/medik8s-controller-logs.sh                     # far snr sbr mdr, denials only
+tools/watch/medik8s-controller-logs.sh snr sbr             # a subset
+tools/watch/medik8s-controller-logs.sh --raw               # all log lines, no filter
+tools/watch/medik8s-controller-logs.sh --grep 'incorrect-node-name'
+tools/watch/medik8s-controller-logs.sh all                 # every medik8s operator incl. nhc/nmo
+```
+
+Follows the controller-manager logs of the workload-availability remediation
+operators in one terminal, every line prefixed with its operator. By default
+it shows **only the trusted-namespace denials** — the
+`Ignoring <Kind> in untrusted namespace` lines every controller's gate logs
+before its real reconciler runs — so during a boundary spec run
+([rhwa-2453](../../docs/TESTCASES/rhwa-2453.md)) what scrolls by is exactly
+the set of controllers acknowledging that they ignored the foreign-namespace
+CRs:
+
+```
+[snr] [pod/self-node-remediation-controller-manager-5c4d67db59-tdhmr/manager] 2026-12-18T23:50:27Z	INFO	controller.SelfNodeRemediation	Ignoring SelfNodeRemediation in untrusted namespace	{"namespace": "namespace-boundary-x7k2p", "name": "incorrect-node-name"}
+```
+
+Silence from an operator whose CR was just created is the regression signal;
+`--raw` exposes what the controller did instead (reconcile noise naming the
+foreign CR, finalizers, NodeNotFound conditions). It is a log tail, not a
+periodic snapshot, so it already follows (`-f`) and has no `--loop` mode.
+
+Tails **every pod** behind each Deployment — SNR and FAR run two replicas,
+only the leader reconciles, and leadership can move mid-run, so
+`oc logs deploy/x` can silently miss the replica that logged the denial. Pods
+are resolved once at startup; a controller pod that restarts mid-run stops
+being followed, so re-run the script if that happens. An operator whose
+Deployment is missing (not installed) is reported, not silently skipped.
+
+Requires `oc`, `grep` and `awk`; runs on Fedora Linux and macOS (bash 3.2)
+alike. `MEDIK8S_WATCH_NS` overrides the namespace.
 
 ## `medik8s-webhook-logs.sh`
 
