@@ -48,6 +48,17 @@ var _ = Describe("Workload Availability Security - Trusted Namespace Boundary",
 					"%s deployment is not Ready", operator.name)
 			}
 
+			if roleadmissionparams.SkipSBR {
+				// ROLE_ADMISSION_SKIP_SBR=true: SBR is omitted entirely,
+				// so skip the sbr-agent / StorageBasedRemediationConfig
+				// setup as well.
+				GinkgoWriter.Printf(
+					"SBR: omitted from the boundary specs (%s=true)\n",
+					roleadmissionparams.SkipSBREnvVar)
+
+				return
+			}
+
 			// SBR's StorageBasedRemediation reconciler runs in the sbr-agent
 			// DaemonSet, not in its controller-manager, and that DaemonSet
 			// exists only while a StorageBasedRemediationConfig CR does. The

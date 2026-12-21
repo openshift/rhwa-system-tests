@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -74,8 +75,11 @@ type boundaryOperator struct {
 var sbrAgentAvailable bool
 
 // boundaryOperators returns the four remediation operators the boundary specs
-// cycle through, one at a time. The operator facts come from
-// roleadmissionparams, which duplicates the operator params packages
+// cycle through, one at a time -- three when roleadmissionparams.SkipSBR is
+// set (ROLE_ADMISSION_SKIP_SBR=true, for older RHWA versions without SBR
+// installed), in which case SBR is omitted entirely: no setup, no CRs, no
+// logs. The operator facts come from roleadmissionparams, which duplicates
+// the operator params packages
 // (farparams, snrparams, sbrparams, mdrparams) because Go's
 // internal-package rule blocks importing them from another suite -- keep them
 // in sync.
@@ -117,7 +121,7 @@ func boundaryOperators() []boundaryOperator {
 		sbr.denialLogMarker = "Ignoring StorageBasedRemediationConfig in untrusted namespace"
 	}
 
-	return []boundaryOperator{
+	operators := []boundaryOperator{
 		{
 			name:           "FAR",
 			kind:           "FenceAgentsRemediation",
@@ -164,6 +168,16 @@ func boundaryOperators() []boundaryOperator {
 			remediationTaintKeys: nil,
 		},
 	}
+
+	if roleadmissionparams.SkipSBR {
+		// ROLE_ADMISSION_SKIP_SBR=true (older RHWA versions without SBR
+		// installed): omit SBR entirely -- no setup, no CRs, no logs.
+		operators = slices.DeleteFunc(operators, func(operator boundaryOperator) bool {
+			return operator.name == "SBR"
+		})
+	}
+
+	return operators
 }
 
 // gvk returns the GroupVersionKind of the operator's remediation CR.

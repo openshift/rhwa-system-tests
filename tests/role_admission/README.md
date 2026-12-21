@@ -39,7 +39,9 @@ Full specification: [docs/TESTCASES/rhwa-2453.md](../../docs/TESTCASES/rhwa-2453
 
 - **Operators**: FAR, SNR, SBR and MDR candidate builds containing the
   controller-side trusted-namespace gate, all installed in
-  `openshift-workload-availability`
+  `openshift-workload-availability` (see [Running without
+  SBR](#running-without-sbr-older-rhwa-versions) for older RHWA versions
+  without SBR)
 - **SBR setup is self-provisioned**: SBR's remediation controller runs in the
   **sbr-agent DaemonSet**, not its controller-manager, and that DaemonSet only
   exists while a `StorageBasedRemediationConfig` CR does. When no agent pods
@@ -103,3 +105,28 @@ and runs on every cluster, and a foreign config would otherwise make the
 manager create PVCs, RBAC and DaemonSets inside the tenant namespace. On
 clusters with RWX storage (or a pre-deployed agent) the full agent-side
 `StorageBasedRemediation` leg runs as before.
+
+### Running without SBR (older RHWA versions)
+
+Older RHWA versions may not include SBR at all. Set
+`ROLE_ADMISSION_SKIP_SBR=true` to omit SBR entirely from both specs:
+
+- no SBR controller-manager deployment readiness check,
+- no `StorageBasedRemediationConfig` / sbr-agent setup (nothing is created),
+- no SBR leg in the operator cycle (no `StorageBasedRemediation` or
+  `StorageBasedRemediationConfig` CRs).
+
+The failure-report dump still lists the SBR CRD, but that is harmless:
+k8sreporter tolerates a missing CRD (it writes a "Failed to fetch" line into
+the dump and continues).
+
+The FAR, SNR and MDR legs run unchanged, and the spec titles (which name all
+four operators) stay as they are. The default — env var unset — keeps the
+current four-operator behaviour, so nothing changes for existing runs:
+
+```bash
+export KUBECONFIG=/absolute/path/to/kubeconfig
+export ROLE_ADMISSION_SKIP_SBR=true
+ginkgo -v --label-filter="role-admission && stability:candidate" \
+    --focus="Trusted Namespace Boundary" ./tests/role_admission/...
+```
