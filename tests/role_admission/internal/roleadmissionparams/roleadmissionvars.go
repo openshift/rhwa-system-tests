@@ -1,13 +1,34 @@
 package roleadmissionparams
 
 import (
+	"os"
+
 	"github.com/medik8s/system-tests/tests/internal/medik8sparams"
 	"github.com/openshift-kni/k8sreporter"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 )
 
+const (
+	// envTrue mirrors medik8sparams' boolean env-var convention: a flag is
+	// enabled by setting the variable to exactly "true".
+	envTrue = "true"
+
+	// SkipSBREnvVar omits SBR entirely from the boundary specs when set to
+	// "true": no SBR deployment readiness check and no
+	// StorageBasedRemediationConfig / sbr-agent setup in BeforeAll, and no
+	// SBR leg in the operator cycle. It exists so the suite can run against
+	// older RHWA versions where SBR is not installed. The default (unset)
+	// keeps the current four-operator behaviour. The reporter still lists
+	// the SBR CRD: a missing CRD only produces a "Failed to fetch" line in
+	// the dump (k8sreporter tolerates it).
+	SkipSBREnvVar = "ROLE_ADMISSION_SKIP_SBR"
+)
+
 var (
+	// SkipSBR is set when SkipSBREnvVar is exactly "true". See SkipSBREnvVar.
+	SkipSBR = os.Getenv(SkipSBREnvVar) == envTrue
+
 	// Labels represents the range of labels that can be used for test cases selection.
 	Labels = []string{medik8sparams.Label, Label}
 
