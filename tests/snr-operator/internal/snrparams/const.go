@@ -142,6 +142,57 @@ const (
 	// take several minutes to delete due to webhook finalizer processing.
 	RemediationCRDeletionTimeout = 5 * time.Minute
 
+	// --- Namespace boundary (self-node-remediation trusted namespaces) constants ---.
+
+	// RemediationIgnoredWrongNamespaceReason is the Kubernetes event reason
+	// emitted by the trusted-namespace gate when it ignores a
+	// foreign-namespace CR.
+	RemediationIgnoredWrongNamespaceReason = "IgnoredUntrustedNamespace"
+
+	// SelfNodeRemediationTaintKey is the taint key SNR applies when it starts
+	// remediating a node through its own reboot strategy.
+	SelfNodeRemediationTaintKey = "remediation.medik8s.io/self-node-remediation"
+
+	// ValidatingWebhookName is the SNR admission webhook that guards
+	// SelfNodeRemediation create and update requests.
+	ValidatingWebhookName = "vselfnoderemediation.kb.io"
+
+	// NamespaceBoundaryEventTimeout bounds the wait for the controller's
+	// warning event on a foreign-namespace CR.
+	NamespaceBoundaryEventTimeout = 2 * time.Minute
+
+	// NamespaceBoundaryObservationWindow is how long the foreign-namespace CR
+	// must stay untouched after the controller has acknowledged ignoring it.
+	NamespaceBoundaryObservationWindow = 2 * time.Minute
+
+	// WebhookBypassLabelKey labels the generated namespace that the SNR
+	// validating webhook is temporarily scoped away from.
+	WebhookBypassLabelKey = "test.medik8s.io/snr-webhook-bypass"
+
+	// WebhookBypassLabelValue is the value carried by the generated namespace
+	// that the SNR validating webhook is temporarily scoped away from.
+	WebhookBypassLabelValue = "true"
+
+	// PeerHealthNodeHealthyMessage is the peer-health server log line emitted
+	// when a queried node has no matching SelfNodeRemediation and is therefore
+	// considered healthy. On a fixed build this is what a foreign-namespace CR
+	// produces, because the server skips untrusted namespaces.
+	PeerHealthNodeHealthyMessage = "no matching SNR found, node is considered healthy"
+
+	// PeerHealthNodeUnhealthyMessage is the peer-health server log line emitted
+	// when a queried node has a matching SelfNodeRemediation and is therefore
+	// considered unhealthy. A pre-fix build logs this for a node named by a
+	// foreign-namespace CR -- the regression the peer-health boundary spec
+	// guards against.
+	PeerHealthNodeUnhealthyMessage = "found matching SNR, node is unhealthy"
+
+	// PeerHealthObservationWindow is how long the real target node is watched
+	// after the foreign-namespace CR is created. It must outlast the worst-case
+	// time for a regressed build to drive the node to reboot (observed ~1-2 min
+	// on a compact cluster with minPeersForRemediation=1 and apiCheckInterval=
+	// 15s); 4 minutes leaves margin.
+	PeerHealthObservationWindow = 4 * time.Minute
+
 	// WorkloadPodReadyTimeout is how long to wait for a test workload pod
 	// to reach Running phase.
 	WorkloadPodReadyTimeout = 2 * time.Minute

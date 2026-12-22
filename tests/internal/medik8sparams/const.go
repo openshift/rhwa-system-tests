@@ -2,6 +2,7 @@ package medik8sparams
 
 import (
 	"os"
+	"strings"
 	"time"
 )
 
@@ -12,21 +13,22 @@ const (
 	OperatorNs = "openshift-workload-availability"
 	// DefaultTimeout represents the default timeout.
 	DefaultTimeout = 300 * time.Second
+
+	// DefaultWorkloadImage is used when WORKLOAD_IMAGE is not set. It is
+	// suitable for local connected runs; CI and disconnected clusters can
+	// still override it with a mirrored image.
+	DefaultWorkloadImage = "registry.access.redhat.com/ubi9/ubi-minimal:latest"
 )
 
-// WorkloadImage is the container image used for test workload pods.
-// Set via WORKLOAD_IMAGE env var. In Prow CI this is written to
-// SHARED_DIR/workload_image by the medik8s-lib step and exported by the
-// e2e-test commands block. For local runs set it manually:
-//
-//	export WORKLOAD_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest
+// WorkloadImage is the container image used for test workload pods. Set
+// WORKLOAD_IMAGE to override the connected-cluster default. In Prow CI this is
+// written to SHARED_DIR/workload_image by the medik8s-lib step and exported by
+// the e2e-test commands block. Disconnected clusters should set it to a
+// mirrored image.
 var WorkloadImage = func() string {
-	img := os.Getenv("WORKLOAD_IMAGE")
-	if img == "" {
-		panic("WORKLOAD_IMAGE env var is required but not set. " +
-			"In Prow CI this is exported from SHARED_DIR/workload_image by the e2e-test commands block. " +
-			"For local runs: export WORKLOAD_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest")
+	if img := strings.TrimSpace(os.Getenv("WORKLOAD_IMAGE")); img != "" {
+		return img
 	}
 
-	return img
+	return DefaultWorkloadImage
 }()
