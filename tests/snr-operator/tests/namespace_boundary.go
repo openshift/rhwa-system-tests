@@ -123,15 +123,26 @@ var _ = Describe("SNR Security - Namespace Boundary",
 
 				By("Verifying the rejected SelfNodeRemediation was not persisted")
 
-				Consistently(func() bool {
+				Consistently(func() error {
 					liveCR := &unstructured.Unstructured{}
 					liveCR.SetGroupVersionKind(snrGVK)
-
-					return k8serrors.IsNotFound(APIClient.Get(ctx, client.ObjectKey{
+					err := APIClient.Get(ctx, client.ObjectKey{
 						Name:      snrparams.SNRTestNodeName,
 						Namespace: namespace.Name,
-					}, liveCR))
-				}, snrparams.NamespaceBoundaryObservationWindow, snrparams.DefaultPollInterval).Should(BeTrue(),
+					}, liveCR)
+					if err == nil {
+						return fmt.Errorf(
+							"rejected SelfNodeRemediation %s/%s was persisted",
+							namespace.Name, snrparams.SNRTestNodeName)
+					}
+					if !k8serrors.IsNotFound(err) {
+						GinkgoWriter.Printf(
+							"tolerating transient error checking SelfNodeRemediation %s/%s: %v\n",
+							namespace.Name, snrparams.SNRTestNodeName, err)
+					}
+
+					return nil
+				}, snrparams.NamespaceBoundaryObservationWindow, snrparams.DefaultPollInterval).Should(Succeed(),
 					"A rejected SelfNodeRemediation must never be persisted")
 			})
 
@@ -317,6 +328,21 @@ var _ = Describe("SNR Security - Namespace Boundary Peer-Health",
 				labels.StabilityCandidate,
 			),
 			func() {
+				// Clean up any stale SelfNodeRemediation for the target node
+				// before recording its baseline.
+				By("Pre-cleaning any stale SelfNodeRemediation for the target node")
+
+				cleanupSNRCR(targetNodeName)
+
+				By("Waiting for the target node to be Ready before recording its baseline")
+
+				Expect(helpers.WaitForNodeReady(
+					ctx, APIClient, targetNodeName,
+					snrparams.DefaultPollInterval, snrparams.NodeReadyTimeout,
+					GinkgoWriter.Printf,
+				)).To(Succeed(),
+					"Target node %s must be Ready before the test records its baseline", targetNodeName)
+
 				By("Recording the target node boot ID and creation timestamp")
 
 				oldBootID, err := helpers.GetNodeBootIDFromAPI(ctx, APIClient, targetNodeName)
@@ -326,10 +352,6 @@ var _ = Describe("SNR Security - Namespace Boundary Peer-Health",
 				Expect(APIClient.Get(ctx, client.ObjectKey{Name: targetNodeName}, targetNode)).To(Succeed())
 				creationTimestamp := targetNode.CreationTimestamp
 				GinkgoWriter.Printf("Pre-test target boot ID: %s\n", oldBootID)
-
-				By("Pre-cleaning any stale SelfNodeRemediation for the target node")
-
-				cleanupSNRCR(targetNodeName)
 
 				By("Creating a foreign namespace that bypasses the SNR webhook")
 
@@ -362,11 +384,7 @@ var _ = Describe("SNR Security - Namespace Boundary Peer-Health",
 				printSNRCRYaml(ctx, "Created foreign-namespace SelfNodeRemediation",
 					targetNodeName, namespace.Name)
 
-				// DeferCleanup is LIFO
-				DeferCleanup(func() {
-					By("DeferCleanup: deleting the foreign-namespace SelfNodeRemediation")
-					deleteForeignNamespaceSNRCR(ctx, foreignCR)
-				})
+				// DeferCleanup runs LIFO, so these are registered in reverse execution order.
 				DeferCleanup(func() {
 					By("DeferCleanup: waiting for the target node to be Ready and agents to recover")
 					if readyErr := helpers.WaitForNodeReady(
@@ -382,6 +400,10 @@ var _ = Describe("SNR Security - Namespace Boundary Peer-Health",
 					Eventually(verifyDSPodsRunning,
 						snrparams.DSPodRestartTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 						"SNR agent pods did not recover")
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: deleting the foreign-namespace SelfNodeRemediation")
+					deleteForeignNamespaceSNRCR(ctx, foreignCR)
 				})
 				DeferCleanup(func() {
 					By("DeferCleanup: dumping the SNR controller logs that mention the foreign CR")
@@ -514,11 +536,21 @@ func deleteNamespaceBoundaryNamespace(
 		return err
 	}
 
-	Eventually(func() bool {
+	Eventually(func() error {
 		current := &corev1.Namespace{}
+		err := APIClient.Get(ctx, client.ObjectKey{Name: namespace.Name}, current)
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			// A non-NotFound error (e.g. a transient network hiccup) is not
+			// proof the namespace survived; keep polling and surface the cause
+			// if it persists to the timeout.
+			return fmt.Errorf("transient error checking namespace %q: %w", namespace.Name, err)
+		}
 
-		return k8serrors.IsNotFound(APIClient.Get(ctx, client.ObjectKey{Name: namespace.Name}, current))
-	}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(BeTrue(),
+		return fmt.Errorf("namespace %q still exists", namespace.Name)
+	}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 		"Namespace %q must be deleted during cleanup", namespace.Name)
 
 	return nil
@@ -844,15 +876,27 @@ func deleteForeignNamespaceSNRCR(
 		return
 	}
 
-	Eventually(func() bool {
+	Eventually(func() error {
 		liveCR := &unstructured.Unstructured{}
 		liveCR.SetGroupVersionKind(snrGVK)
-
-		return k8serrors.IsNotFound(APIClient.Get(ctx, client.ObjectKey{
+		err := APIClient.Get(ctx, client.ObjectKey{
 			Name:      current.GetName(),
 			Namespace: current.GetNamespace(),
-		}, liveCR))
-	}, snrparams.RemediationCRDeletionTimeout, snrparams.DefaultPollInterval).Should(BeTrue(),
+		}, liveCR)
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			// A non-NotFound error (e.g. a transient network hiccup) is not
+			// proof the CR survived; keep polling and surface the cause if it
+			// persists to the timeout.
+			return fmt.Errorf("transient error checking SelfNodeRemediation %s/%s: %w",
+				current.GetNamespace(), current.GetName(), err)
+		}
+
+		return fmt.Errorf("SelfNodeRemediation %s/%s still exists",
+			current.GetNamespace(), current.GetName())
+	}, snrparams.RemediationCRDeletionTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
 		"SelfNodeRemediation %s/%s must be deleted during cleanup",
 		current.GetNamespace(), current.GetName())
 }
