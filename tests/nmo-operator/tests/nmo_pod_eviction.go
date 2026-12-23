@@ -202,8 +202,9 @@ func hasDaemonSetOrNodeOwner(ownerRefs []metav1.OwnerReference) bool {
 
 // isIgnoredAfterDrain reports whether a pod found on the drained node must not count
 // as a leftover workload: finished pods (the drainer ignores them, and the Python
-// scanned Running+Ready pods only), pods already terminating, and the ownerless guard
-// pods the control-plane operators pin to the node.
+// scanned Running+Ready pods only), pods already terminating, the ownerless guard
+// pods the control-plane operators pin to the node, and the short-lived
+// revision-pruner Job pods the kube-scheduler operator can spawn at any time.
 func isIgnoredAfterDrain(podItem *corev1.Pod) bool {
 	if podItem.Status.Phase == corev1.PodSucceeded || podItem.Status.Phase == corev1.PodFailed {
 		return true
@@ -213,7 +214,7 @@ func isIgnoredAfterDrain(podItem *corev1.Pod) bool {
 		return true
 	}
 
-	return isGuardPod(podItem)
+	return isGuardPod(podItem) || isRevisionPrunerPod(podItem)
 }
 
 // isGuardPod matches the per-node guard pods OpenShift runs without owner references
@@ -230,6 +231,16 @@ func isGuardPod(podItem *corev1.Pod) bool {
 	}
 
 	return false
+}
+
+// isRevisionPrunerPod matches the short-lived revision-pruner Job pods the
+// kube-scheduler operator creates in the openshift-kube-scheduler namespace.
+// These pods can appear during or after a node drain and complete quickly;
+// they are not evictable workloads and must not cause the drain verification
+// to fail.
+func isRevisionPrunerPod(podItem *corev1.Pod) bool {
+	return podItem.Namespace == "openshift-kube-scheduler" &&
+		strings.HasPrefix(podItem.Name, "revision-pruner")
 }
 
 // waitForNMOControllerOffNode waits until a Running, containers-ready NMO controller
