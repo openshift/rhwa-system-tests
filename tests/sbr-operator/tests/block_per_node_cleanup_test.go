@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
+	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -477,115 +479,162 @@ func TestBPNCleanupPollRetriesTransientErrors(t *testing.T) {
 	}
 }
 
-type bpnPhaseFixtures struct {
-	client.Client
-	objects   map[string]*unstructured.Unstructured
-	deleted   []string
-	deadlines []time.Time
+func bpnNewCleanupFixtures() (template, config *unstructured.Unstructured) {
+	template = bpnNewPendingSBR()
+	template.SetName("template")
+	template.SetUID(types.UID("template"))
+	template.SetKind("StorageBasedRemediationTemplate")
+	config = bpnNewPendingSBR()
+	config.SetName("config")
+	config.SetUID(types.UID("config"))
+	config.SetKind("StorageBasedRemediationConfig")
+
+	return template, config
 }
 
-func (fixtures *bpnPhaseFixtures) Get(ctx context.Context, key client.ObjectKey, object client.Object,
-	_ ...client.GetOption,
-) error {
-	deadline, _ := ctx.Deadline()
-	fixtures.deadlines = append(fixtures.deadlines, deadline)
-	current := fixtures.objects[key.Name]
-	if current == nil {
-		return apierrors.NewNotFound(schema.GroupResource{Resource: "fixtures"}, key.Name)
+func TestBPNFixtureDeletionRetriesTheNHCDeletionDenial(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	template, config := bpnNewCleanupFixtures()
+	// The request is already gone. The NHC record outlives it for one reconcile
+	// interval, so the first deletion attempt still meets the denial.
+	cluster := bpnNewReleaseCluster(nhc, nil)
+	bpnUseReleaseAPI(t, cluster, template, config)
+	fixture := &bpnFixture{ctx: t.Context(), nhc: nhc, template: template, config: config}
+	if err := fixture.deleteFixtures(nil); err != nil {
+		t.Fatalf("the NHC deletion retry must finish the fixture deletions: %v", err)
 	}
-	target, ok := object.(*unstructured.Unstructured)
-	if !ok {
-		return fmt.Errorf("unexpected fixture type %T", object)
+	cluster.mu.Lock()
+	deletions := append([]string(nil), cluster.deletions...)
+	nhcDeleted := cluster.nhc == nil
+	cluster.mu.Unlock()
+	want := []string{
+		"NodeHealthCheck",
+		"NodeHealthCheck",
+		"StorageBasedRemediationTemplate",
+		"StorageBasedRemediationConfig",
 	}
-	current.DeepCopyInto(target)
-
-	return nil
+	if !nhcDeleted || len(deletions) != len(want) {
+		t.Fatalf("the NHC deletion must be denied once and retried, got %v", deletions)
+	}
+	for index, kind := range want {
+		if deletions[index] != kind {
+			t.Fatalf("the NHC deletion must be denied once and retried, got %v", deletions)
+		}
+	}
 }
 
-func (fixtures *bpnPhaseFixtures) Delete(ctx context.Context, object client.Object,
-	options ...client.DeleteOption,
-) error {
-	deadline, _ := ctx.Deadline()
-	fixtures.deadlines = append(fixtures.deadlines, deadline)
-	deleteOptions := &client.DeleteOptions{}
-	for _, option := range options {
-		option.ApplyToDelete(deleteOptions)
+func TestBPNHCRecordPersistsWhileRequestLives(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, request)
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	if err := APIClient.Delete(t.Context(), nhc.DeepCopy()); err == nil {
+		t.Fatal("the admission denial must reject the NHC deletion")
 	}
-	if deleteOptions.Preconditions == nil || deleteOptions.Preconditions.UID == nil ||
-		*deleteOptions.Preconditions.UID != object.GetUID() {
-		return errors.New("fixture deletion needs the original UID precondition")
+	current := &unstructured.Unstructured{}
+	current.SetGroupVersionKind(nhc.GroupVersionKind())
+	if err := APIClient.Get(t.Context(), client.ObjectKeyFromObject(nhc), current); err != nil {
+		t.Fatal(err)
 	}
-	fixtures.deleted = append(fixtures.deleted, object.GetName())
-	if len(object.GetFinalizers()) == 0 {
-		delete(fixtures.objects, object.GetName())
+	if !bpnNHCRecordsRemediation(current) {
+		t.Fatal("the record must persist while the remediation request lives")
 	}
-
-	return nil
 }
 
-func TestBPNFixtureDeletionSharesOnePhase(t *testing.T) {
-	for _, held := range []bool{false, true} {
-		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
-			fixture := &bpnFixture{}
-			api := &bpnPhaseFixtures{objects: map[string]*unstructured.Unstructured{}}
-			for index, name := range []string{"nhc", "template", "config"} {
-				object := bpnNewPendingSBR()
-				object.SetName(name)
-				object.SetUID(types.UID(name))
-				if held && index == 0 {
-					object.SetFinalizers([]string{"preserve"})
-				}
-				api.objects[name] = object.DeepCopy()
-				switch index {
-				case 0:
-					fixture.nhc = object
-				case 1:
-					fixture.template = object
-				case 2:
-					fixture.config = object
-				}
-			}
-			originalClient := APIClient
-			APIClient = &clients.Settings{Client: api}
-			t.Cleanup(func() { APIClient = originalClient })
-			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-			defer cancel()
-			deadline, _ := ctx.Deadline()
-			err := fixture.deleteFixtures(ctx, nil)
-			if (err != nil) != held {
-				t.Fatalf("normal deletion result = %v, held finalizer = %t", err, held)
-			}
-			if len(api.deleted) != 3 {
-				t.Fatalf("all deletions must start without a serial wait: %v", api.deleted)
-			}
-			if held && len(api.objects["nhc"].GetFinalizers()) != 1 {
-				t.Fatal("normal deletion must preserve finalizers")
-			}
-			for _, observed := range api.deadlines {
-				if !observed.Equal(deadline) {
-					t.Fatalf("fixture calls must share deadline %s, observed %s", deadline, observed)
-				}
-			}
-		})
+func TestBPNFixtureDeletionKeepsDependenciesWhenNHCDeletionFails(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	template, config := bpnNewCleanupFixtures()
+	cluster := bpnNewReleaseCluster(nhc, request)
+	// The stored NHC has a different UID, so the deletion aborts on the identity
+	// check instead of spending its whole budget.
+	stored := nhc.DeepCopy()
+	stored.SetUID(types.UID("replacement-nhc"))
+	cluster.mu.Lock()
+	cluster.nhc = stored
+	cluster.mu.Unlock()
+	bpnUseReleaseAPI(t, cluster, template, config)
+	fixture := &bpnFixture{ctx: t.Context(), nhc: nhc, template: template, config: config}
+	err := fixture.deleteFixtures(nil)
+	if err == nil || !strings.Contains(err.Error(), nhc.GetName()) {
+		t.Fatalf("a failed NHC deletion must report the NHC: %v", err)
+	}
+	cluster.mu.Lock()
+	deletions := append([]string(nil), cluster.deletions...)
+	nhcKept := cluster.nhc != nil
+	cluster.mu.Unlock()
+	if len(deletions) != 0 {
+		t.Fatalf("a failed NHC deletion must stop the fixture deletions, got %v", deletions)
+	}
+	if !nhcKept {
+		t.Fatal("a failed NHC deletion must keep the NHC")
+	}
+	for _, object := range []*unstructured.Unstructured{template, config} {
+		current := &unstructured.Unstructured{}
+		current.SetGroupVersionKind(object.GroupVersionKind())
+		if err := APIClient.Get(t.Context(), client.ObjectKeyFromObject(object), current); err != nil {
+			t.Fatalf("the NHC dependencies must stay in place while the NHC remains: %v", err)
+		}
+	}
+	cluster.mu.Lock()
+	cluster.nhc.SetUID(nhc.GetUID())
+	bpnModelNHCClearsRecordedRemediation(cluster.nhc)
+	cluster.mu.Unlock()
+	if err := fixture.deleteFixtures(nil); err != nil {
+		t.Fatalf("the fixture deletions must finish once the NHC identity returns: %v", err)
+	}
+	cluster.mu.Lock()
+	nhcDeleted := cluster.nhc == nil
+	cluster.mu.Unlock()
+	if !nhcDeleted {
+		t.Fatal("the NHC deletion must succeed once its identity returns and its record clears")
+	}
+}
+
+func TestBPNFixtureDeletionBudgets(t *testing.T) {
+	nhc := bpnNewPendingSBR()
+	nhc.SetKind("NodeHealthCheck")
+	template, config := bpnNewCleanupFixtures()
+	fixture := &bpnFixture{nhc: nhc, template: template, config: config}
+	sequence := fixture.fixtureDeletions()
+	want := []bpnFixtureDeletion{
+		{object: nhc, budget: sbrparams.BPNRelease, remainingDependOnIt: true},
+		{object: template, budget: sbrparams.BPNRelease},
+		{object: config, budget: sbrparams.BPNAgentReady},
+	}
+	if len(sequence) != len(want) {
+		t.Fatalf("the deletion sequence = %v, want %v", sequence, want)
+	}
+	for index, deletion := range sequence {
+		if deletion.object != want[index].object || deletion.budget != want[index].budget ||
+			deletion.remainingDependOnIt != want[index].remainingDependOnIt {
+			t.Fatalf("the deletion sequence = %v, want %v", sequence, want)
+		}
 	}
 }
 
 func TestBPNFixturePhaseWaitsForOwnedOperands(t *testing.T) {
 	claim := bpnNewObjectWithOwnerUID("PersistentVolumeClaim", "probe", "claim", "config")
-	fixture, _ := bpnUseFakeAPIWithOwnedOperands(t, claim)
+	fixture, api := bpnUseFakeAPIWithOwnedOperands(t, claim)
 	fixture.config = bpnNewPendingSBR()
 	fixture.config.SetName("config")
 	fixture.config.SetUID("config")
-	api := &bpnPhaseFixtures{objects: map[string]*unstructured.Unstructured{"config": fixture.config.DeepCopy()}}
-	APIClient.Client = api
+	owners := map[types.UID]bool{"config": true, "claim": true}
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	err := fixture.deleteFixtures(ctx, map[types.UID]bool{"config": true, "claim": true})
+	err := bpnCleanupPollWithin(ctx, func(call context.Context) error {
+		return fixture.checkNoOwnedSBRConfigOperands(call, owners)
+	})
 	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "probe") {
-		t.Fatalf("the shared fixture phase must wait for its owned claim: %v", err)
+		t.Fatalf("the operand phase must wait for its owned claim: %v", err)
 	}
-	if len(api.objects) != 0 || len(api.deleted) != 1 {
-		t.Fatal("fixture deletion must finish before waiting for its remaining operands")
+	if err := api.Resource(corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")).
+		Namespace(claim.GetNamespace()).Delete(t.Context(), claim.GetName(), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.checkNoOwnedSBRConfigOperands(t.Context(), owners); err != nil {
+		t.Fatalf("a deleted claim must satisfy the operand phase: %v", err)
 	}
 }
 
@@ -810,5 +859,669 @@ func TestBPNRecoveryRequiresNoCurrentRequestsOnSelectedWorkers(t *testing.T) {
 	}
 	if err := fixture.checkNoCurrentWorkerRequests(t.Context()); err != nil {
 		t.Fatalf("request for an unselected worker must not block recovery: %v", err)
+	}
+}
+
+// bpnNewCleanupNHC returns the NHC as it looks while the remediation request
+// exists: the status records the remediation and the phase is Remediating.
+func bpnNewCleanupNHC(request *unstructured.Unstructured) *unstructured.Unstructured {
+	nhc := buildNHC("owned")
+	nhc.SetUID(types.UID("owned"))
+	_ = unstructured.SetNestedSlice(nhc.Object, []interface{}{
+		map[string]interface{}{
+			"name": request.GetName(),
+			"remediations": []interface{}{
+				map[string]interface{}{
+					"resource": map[string]interface{}{
+						"kind": request.GetKind(), "name": request.GetName(),
+						"namespace": request.GetNamespace(), "uid": string(request.GetUID()),
+					},
+					"started": "2026-12-23T06:00:13Z",
+				},
+			},
+		},
+	}, "status", "unhealthyNodes")
+	_ = unstructured.SetNestedField(nhc.Object, "Remediating", "status", "phase")
+
+	return nhc
+}
+
+// bpnPauseCleanupNHC returns the NHC as the forced release leaves it: the test
+// pause request is set and the phase is Paused.
+func bpnPauseCleanupNHC(nhc *unstructured.Unstructured) *unstructured.Unstructured {
+	_ = unstructured.SetNestedStringSlice(nhc.Object, []string{bpnNHCPauseRequest}, "spec", "pauseRequests")
+	_ = unstructured.SetNestedField(nhc.Object, "Paused", "status", "phase")
+
+	return nhc
+}
+
+// bpnModelNHCPhase sets the NHC status phase the way the NHC controller derives it.
+func bpnModelNHCPhase(nhc *unstructured.Unstructured) {
+	phase := "Enabled"
+	pauseRequests, _, _ := unstructured.NestedStringSlice(nhc.Object, "spec", "pauseRequests")
+	if len(pauseRequests) > 0 {
+		phase = "Paused"
+	} else if bpnNHCRecordsRemediation(nhc) {
+		phase = "Remediating"
+	}
+	_ = unstructured.SetNestedField(nhc.Object, phase, "status", "phase")
+}
+
+// bpnModelNHCClearsRecordedRemediation removes the unhealthy Node entries that
+// record a remediation, the way the NHC controller does for a healthy Node.
+func bpnModelNHCClearsRecordedRemediation(nhc *unstructured.Unstructured) {
+	nodes, found, err := unstructured.NestedSlice(nhc.Object, "status", "unhealthyNodes")
+	if err != nil || !found {
+		return
+	}
+	remaining := make([]interface{}, 0, len(nodes))
+	for _, entry := range nodes {
+		if node, isMap := entry.(map[string]interface{}); isMap {
+			remediations, _, remErr := unstructured.NestedSlice(node, "remediations")
+			if remErr == nil && len(remediations) > 0 {
+				continue
+			}
+		}
+		remaining = append(remaining, entry)
+	}
+	if len(remaining) == len(nodes) {
+		return
+	}
+	if len(remaining) == 0 {
+		unstructured.RemoveNestedField(nhc.Object, "status", "unhealthyNodes")
+
+		return
+	}
+	_ = unstructured.SetNestedSlice(nhc.Object, remaining, "status", "unhealthyNodes")
+}
+
+// bpnRestrictedNodeUID is the UID of the Node that carries the SBR restrictions
+// in the modeled cluster.
+const bpnRestrictedNodeUID = "node-a"
+
+// bpnReleaseCluster models the cluster state that the cleanup release path acts
+// on: one Node that carries the SBR restrictions, the NHC that recorded the
+// remediation, and the remediation request itself.
+type bpnReleaseCluster struct {
+	mu                           sync.Mutex
+	node, nodeBaseline           *corev1.Node
+	request, nhc                 *unstructured.Unstructured
+	requestGetsBeforeNHCDeletion int
+	requestDeleteErr             error
+	nhcReconcileDue              bool
+	deletions                    []string
+}
+
+func bpnNewReleaseCluster(nhc, request *unstructured.Unstructured) *bpnReleaseCluster {
+	baseline := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker-a", UID: bpnRestrictedNodeUID}}
+	current := baseline.DeepCopy()
+	current.Spec.Unschedulable = true
+	current.Spec.Taints = []corev1.Taint{
+		{Key: "node.kubernetes.io/out-of-service", Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute},
+	}
+
+	return &bpnReleaseCluster{node: current, nodeBaseline: baseline, nhc: nhc, request: request}
+}
+
+func (cluster *bpnReleaseCluster) releaseNodeRestrictions() {
+	cluster.node.Spec.Unschedulable = cluster.nodeBaseline.Spec.Unschedulable
+	cluster.node.Spec.Taints = cluster.nodeBaseline.Spec.Taints
+}
+
+// releaseRequestRestrictions models the release rule of the SBR operator. The
+// operator mutates a Node only when the request saved that Node's UID. A request
+// without a saved Node UID releases nothing, even when its deletion succeeds.
+func (cluster *bpnReleaseCluster) releaseRequestRestrictions(request *unstructured.Unstructured) {
+	nodeUID, _, _ := unstructured.NestedString(request.Object, "status", "nodeUID")
+	if types.UID(nodeUID) != cluster.nodeBaseline.UID {
+		return
+	}
+	cluster.releaseNodeRestrictions()
+}
+
+// bpnNewBoundSBR returns a remediation request the way the operator stores it
+// while it holds the restrictions: the request carries the SBR finalizer and the
+// UID of the Node it is bound to.
+func bpnNewBoundSBR(t *testing.T) *unstructured.Unstructured {
+	t.Helper()
+	request := bpnNewPendingSBR()
+	if err := unstructured.SetNestedField(request.Object, bpnRestrictedNodeUID, "status", "nodeUID"); err != nil {
+		t.Fatal(err)
+	}
+	request.SetFinalizers([]string{sbrparams.SBRRemediationFinalizer})
+
+	return request
+}
+
+// bpnHasSBRFinalizer reports whether the request carries the finalizer of the SBR
+// operator. The finalizer holds a deleting request until the operator releases
+// the restrictions and removes it.
+func bpnHasSBRFinalizer(request *unstructured.Unstructured) bool {
+	for _, finalizer := range request.GetFinalizers() {
+		if finalizer == sbrparams.SBRRemediationFinalizer {
+			return true
+		}
+	}
+
+	return false
+}
+
+// bpnReleaseStateClient serves the NHC and the remediation request from the
+// modeled cluster state. It applies the NHC admission rule: deletion is rejected
+// while the NHC status records a remediation. Deletion of the request releases
+// the Node restrictions, the way the SBR operator releases them.
+type bpnReleaseStateClient struct {
+	client.Client
+	cluster *bpnReleaseCluster
+}
+
+func (stateClient *bpnReleaseStateClient) serve(object client.Object, stored *unstructured.Unstructured,
+	resource, name string,
+) error {
+	if stored == nil {
+		return apierrors.NewNotFound(schema.GroupResource{Resource: resource}, name)
+	}
+	target, ok := object.(*unstructured.Unstructured)
+	if !ok {
+		return fmt.Errorf("unexpected object type %T", object)
+	}
+	stored.DeepCopyInto(target)
+
+	return nil
+}
+
+func (stateClient *bpnReleaseStateClient) Get(ctx context.Context, key client.ObjectKey,
+	object client.Object, options ...client.GetOption,
+) error {
+	cluster := stateClient.cluster
+	cluster.mu.Lock()
+	defer cluster.mu.Unlock()
+	switch object.GetObjectKind().GroupVersionKind().Kind {
+	case "NodeHealthCheck":
+		if cluster.nhc != nil && cluster.nhcReconcileDue {
+			pauseRequests, _, _ := unstructured.NestedStringSlice(cluster.nhc.Object, "spec", "pauseRequests")
+			if len(pauseRequests) == 0 && cluster.request == nil {
+				// The controller cleared the record on the reconcile that followed
+				// the denied deletion, because no request remained.
+				bpnModelNHCClearsRecordedRemediation(cluster.nhc)
+				bpnModelNHCPhase(cluster.nhc)
+				cluster.nhcReconcileDue = false
+			}
+		}
+
+		return stateClient.serve(object, cluster.nhc, "nodehealthchecks", key.Name)
+	case "StorageBasedRemediation":
+		if cluster.request != nil && cluster.request.GetDeletionTimestamp() != nil {
+			// The operator released the restrictions and removed its finalizer on
+			// the reconcile that followed the deletion request.
+			released := cluster.request
+			cluster.request = nil
+			cluster.releaseRequestRestrictions(released)
+
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "storagebasedremediations"}, key.Name)
+		}
+
+		return stateClient.serve(object, cluster.request, "storagebasedremediations", key.Name)
+	}
+
+	return stateClient.Client.Get(ctx, key, object, options...)
+}
+
+func (stateClient *bpnReleaseStateClient) Delete(ctx context.Context, object client.Object,
+	options ...client.DeleteOption,
+) error {
+	cluster := stateClient.cluster
+	cluster.mu.Lock()
+	defer cluster.mu.Unlock()
+	kind := object.GetObjectKind().GroupVersionKind().Kind
+	cluster.deletions = append(cluster.deletions, kind)
+	switch kind {
+	case "NodeHealthCheck":
+		if cluster.nhc == nil {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "nodehealthchecks"}, object.GetName())
+		}
+		if bpnNHCRecordsRemediation(cluster.nhc) {
+			// The denial persists until a later reconcile clears the record.
+			cluster.nhcReconcileDue = true
+
+			return apierrors.NewForbidden(schema.GroupResource{Resource: "nodehealthchecks"},
+				object.GetName(), fmt.Errorf("deletion prohibited due to running remediation"))
+		}
+		cluster.nhc = nil
+
+		return nil
+	case "StorageBasedRemediation":
+		if cluster.requestDeleteErr != nil {
+			return cluster.requestDeleteErr
+		}
+		if cluster.request == nil {
+			return apierrors.NewNotFound(schema.GroupResource{Resource: "storagebasedremediations"}, object.GetName())
+		}
+		if cluster.request.GetDeletionTimestamp() != nil {
+			return nil
+		}
+		if !bpnHasSBRFinalizer(cluster.request) {
+			// A request without the finalizer goes away at once. The release rule
+			// still decides the Node mutation.
+			released := cluster.request
+			cluster.request = nil
+			cluster.releaseRequestRestrictions(released)
+
+			return nil
+		}
+		// The deletion request stays recorded, and the SBR finalizer holds the
+		// request until the operator releases the restrictions.
+		deletionAt := metav1.Now()
+		cluster.request.SetDeletionTimestamp(&deletionAt)
+
+		return nil
+	}
+
+	return stateClient.Client.Delete(ctx, object, options...)
+}
+
+// bpnNewReleaseDynamicClient models the NHC controller and the request lifecycle
+// on the dynamic API. The NHC phase follows its pause requests and its recorded
+// remediation. A running NHC clears its record once the request is gone. The
+// request disappears after a set number of reads, which models the deletion by
+// NHC after its healthy delay.
+func bpnNewReleaseDynamicClient(cluster *bpnReleaseCluster) *dynamicfake.FakeDynamicClient {
+	nhcResource := schema.GroupVersionResource{
+		Group: sbrparams.NHCAPIGroup, Version: sbrparams.NHCAPIVersion, Resource: "nodehealthchecks",
+	}
+	sbrResource := schema.GroupVersionResource{
+		Group: sbrparams.CRDGroup, Version: sbrparams.CRDVersion, Resource: "storagebasedremediations",
+	}
+	listKinds := map[schema.GroupVersionResource]string{
+		nhcResource: "NodeHealthCheckList", sbrResource: "StorageBasedRemediationList",
+	}
+	api := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+	api.PrependReactor("get", "nodehealthchecks", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cluster.mu.Lock()
+		defer cluster.mu.Unlock()
+		get, ok := action.(k8stesting.GetAction)
+		if !ok {
+			return true, nil, fmt.Errorf("unexpected NHC action type %T", action)
+		}
+		if cluster.nhc == nil {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "nodehealthchecks"}, get.GetName())
+		}
+		current := cluster.nhc.DeepCopy()
+		pauseRequests, _, _ := unstructured.NestedStringSlice(current.Object, "spec", "pauseRequests")
+		if len(pauseRequests) == 0 && cluster.request == nil {
+			bpnModelNHCClearsRecordedRemediation(current)
+			bpnModelNHCPhase(current)
+			cluster.nhc = current.DeepCopy()
+		}
+
+		return true, current, nil
+	})
+	api.PrependReactor("update", "nodehealthchecks", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cluster.mu.Lock()
+		defer cluster.mu.Unlock()
+		update, ok := action.(k8stesting.UpdateAction)
+		if !ok {
+			return true, nil, fmt.Errorf("unexpected NHC action type %T", action)
+		}
+		object, ok := update.GetObject().(*unstructured.Unstructured)
+		if !ok {
+			return true, nil, fmt.Errorf("unexpected NHC object type %T", update.GetObject())
+		}
+		cluster.nhc = object.DeepCopy()
+		bpnModelNHCPhase(cluster.nhc)
+
+		return true, cluster.nhc.DeepCopy(), nil
+	})
+	api.PrependReactor("get", "storagebasedremediations", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cluster.mu.Lock()
+		defer cluster.mu.Unlock()
+		get, ok := action.(k8stesting.GetAction)
+		if !ok {
+			return true, nil, fmt.Errorf("unexpected request action type %T", action)
+		}
+		if cluster.request == nil {
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "storagebasedremediations"},
+				get.GetName())
+		}
+		if cluster.request.GetDeletionTimestamp() != nil {
+			// The operator released the restrictions and removed its finalizer on
+			// the reconcile that followed the deletion request.
+			released := cluster.request
+			cluster.request = nil
+			cluster.releaseRequestRestrictions(released)
+
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "storagebasedremediations"},
+				get.GetName())
+		}
+		if cluster.requestGetsBeforeNHCDeletion > 0 {
+			cluster.requestGetsBeforeNHCDeletion--
+
+			return true, cluster.request.DeepCopy(), nil
+		}
+		// NHC issued the deletion.
+		if !bpnHasSBRFinalizer(cluster.request) {
+			released := cluster.request
+			cluster.request = nil
+			cluster.releaseRequestRestrictions(released)
+
+			return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "storagebasedremediations"},
+				get.GetName())
+		}
+		// The SBR finalizer holds the request until the operator releases the
+		// restrictions.
+		deletionAt := metav1.Now()
+		cluster.request.SetDeletionTimestamp(&deletionAt)
+
+		return true, cluster.request.DeepCopy(), nil
+	})
+
+	return api
+}
+
+func bpnUseReleaseAPI(t *testing.T, cluster *bpnReleaseCluster, template, config *unstructured.Unstructured) {
+	t.Helper()
+	builder := clientfake.NewClientBuilder()
+	for _, object := range []*unstructured.Unstructured{template, config} {
+		if object != nil {
+			builder = builder.WithObjects(object.DeepCopy())
+		}
+	}
+	api := bpnNewReleaseDynamicClient(cluster)
+	originalClient := APIClient
+	APIClient = &clients.Settings{
+		Client: &bpnReleaseStateClient{Client: builder.Build(), cluster: cluster}, Interface: api,
+		CoreV1Interface: bpnCleanupCore{nodes: bpnCleanupNodes{get: func(context.Context) (*corev1.Node, error) {
+			cluster.mu.Lock()
+			defer cluster.mu.Unlock()
+
+			return cluster.node.DeepCopy(), nil
+		}}},
+	}
+	t.Cleanup(func() { APIClient = originalClient })
+}
+
+func bpnNewReleaseFixture(t *testing.T, cluster *bpnReleaseCluster, nhc, request *unstructured.Unstructured,
+) *bpnFixture {
+	t.Helper()
+
+	return &bpnFixture{
+		ctx: t.Context(), prepared: true, nhc: nhc,
+		nhcRequests:     map[types.UID]bool{request.GetUID(): true},
+		requests:        []*unstructured.Unstructured{request},
+		nodes:           []*bpnNode{{initial: cluster.nodeBaseline.DeepCopy()}},
+		nhcHealthyDelay: sbrparams.BPNNHCHealthyDelay,
+	}
+}
+
+func bpnCollectReleaseFailures(fixture *bpnFixture, storageRestored bool) (bool, []string) {
+	var failures []string
+	released := fixture.releaseCleanupRequests(func(label string, operation func() error) {
+		if err := operation(); err != nil {
+			failures = append(failures, label+": "+err.Error())
+		}
+	}, storageRestored)
+
+	return released, failures
+}
+
+func TestBPNNHCOwnsActiveRequest(t *testing.T) {
+	request := bpnNewPendingSBR()
+	paused := bpnPauseCleanupNHC(bpnNewCleanupNHC(request))
+	fixture := &bpnFixture{
+		nhc: bpnNewCleanupNHC(request), nhcRequests: map[types.UID]bool{request.GetUID(): true},
+	}
+	if !fixture.nhcOwnsActiveRequest(request) {
+		t.Fatal("an unpaused NHC that owns the request must allow the natural release")
+	}
+	fixture.nhc = paused
+	if fixture.nhcOwnsActiveRequest(request) {
+		t.Fatal("a paused NHC must not allow the natural release")
+	}
+	fixture.nhc = nil
+	if fixture.nhcOwnsActiveRequest(request) {
+		t.Fatal("a missing NHC must not allow the natural release")
+	}
+	delete(fixture.nhcRequests, request.GetUID())
+	fixture.nhc = bpnNewCleanupNHC(request)
+	if fixture.nhcOwnsActiveRequest(request) {
+		t.Fatal("a request the NHC does not own must not allow the natural release")
+	}
+}
+
+func TestBPNReleaseForcesNHCOwnedRequestWhenStorageLags(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, request)
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	released, failures := bpnCollectReleaseFailures(fixture, false)
+	if !released || len(failures) > 0 {
+		t.Fatalf("the forced release must succeed: released=%t failures=%v", released, failures)
+	}
+	pauseRequests, _, err := unstructured.NestedStringSlice(fixture.nhc.Object, "spec", "pauseRequests")
+	if err != nil || len(pauseRequests) != 1 || pauseRequests[0] != bpnNHCPauseRequest {
+		t.Fatalf("the forced release must pause NHC, got %v (%v)", pauseRequests, err)
+	}
+	cluster.mu.Lock()
+	stillRestricted := cluster.node.Spec.Unschedulable || len(cluster.node.Spec.Taints) > 0
+	requestGone := cluster.request == nil
+	nhcRecordsRemediation := bpnNHCRecordsRemediation(cluster.nhc)
+	cluster.mu.Unlock()
+	if stillRestricted || !requestGone {
+		t.Fatalf("the forced release must remove the request and the restrictions: "+
+			"stillRestricted=%t requestGone=%t", stillRestricted, requestGone)
+	}
+	if !nhcRecordsRemediation {
+		t.Fatal("a paused NHC must keep its recorded remediation")
+	}
+	if _, complete := fixture.released[request.GetUID()]; !complete {
+		t.Fatal("the forced release must delete the request")
+	}
+}
+
+func TestBPNReleaseKeepsNaturalDeletionWhenStorageRestored(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, request)
+	cluster.requestGetsBeforeNHCDeletion = 1
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	released, failures := bpnCollectReleaseFailures(fixture, true)
+	if !released || len(failures) > 0 {
+		t.Fatalf("the natural release must succeed: released=%t failures=%v", released, failures)
+	}
+	pauseRequests, _, err := unstructured.NestedStringSlice(fixture.nhc.Object, "spec", "pauseRequests")
+	if err != nil || len(pauseRequests) > 0 {
+		t.Fatalf("the natural release must not pause NHC, got %v (%v)", pauseRequests, err)
+	}
+	cluster.mu.Lock()
+	stillRestricted := cluster.node.Spec.Unschedulable || len(cluster.node.Spec.Taints) > 0
+	requestGone := cluster.request == nil
+	cluster.mu.Unlock()
+	if stillRestricted || !requestGone {
+		t.Fatalf("the natural release must remove the request and the restrictions: "+
+			"stillRestricted=%t requestGone=%t", stillRestricted, requestGone)
+	}
+	if _, complete := fixture.released[request.GetUID()]; !complete {
+		t.Fatal("the natural release must record the deleted request")
+	}
+}
+
+func TestBPNForcedReleaseRecoversNaturalDeletionFailure(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, request)
+	// NHC does not delete the request within the cleanup budget.
+	cluster.requestGetsBeforeNHCDeletion = 1000
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	// The natural wait budget is the healthy delay plus the release budget.
+	// Shrink that budget below one poll interval, so the wait fails on its
+	// deadline at once. The request stays live and bound to worker-a.
+	fixture.nhcHealthyDelay = 100*time.Millisecond - sbrparams.BPNRelease
+	released, failures := bpnCollectReleaseFailures(fixture, true)
+	if !released {
+		t.Fatalf("the forced release must recover the natural deletion failure: failures=%v", failures)
+	}
+	if len(failures) != 1 || !strings.Contains(failures[0], "normal CR deletion") {
+		t.Fatalf("the first release error must stay in the diagnostics: %v", failures)
+	}
+	cluster.mu.Lock()
+	requestGone := cluster.request == nil
+	stillRestricted := cluster.node.Spec.Unschedulable || len(cluster.node.Spec.Taints) > 0
+	cluster.mu.Unlock()
+	if !requestGone || stillRestricted {
+		t.Fatalf("the recovered release must remove the live request and the restrictions: "+
+			"requestGone=%t stillRestricted=%t", requestGone, stillRestricted)
+	}
+}
+
+func TestBPNReleaseDeletesForeignRequestWithoutForcing(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, request)
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	delete(fixture.nhcRequests, request.GetUID())
+	released, failures := bpnCollectReleaseFailures(fixture, false)
+	if !released || len(failures) > 0 {
+		t.Fatalf("a present request without an NHC owner must release directly: "+
+			"released=%t failures=%v", released, failures)
+	}
+	pauseRequests, _, err := unstructured.NestedStringSlice(fixture.nhc.Object, "spec", "pauseRequests")
+	if err != nil || len(pauseRequests) > 0 {
+		t.Fatalf("a request without an NHC owner must not pause NHC, got %v (%v)", pauseRequests, err)
+	}
+	cluster.mu.Lock()
+	requestGone := cluster.request == nil
+	stillRestricted := cluster.node.Spec.Unschedulable || len(cluster.node.Spec.Taints) > 0
+	cluster.mu.Unlock()
+	if !requestGone || stillRestricted {
+		t.Fatalf("the direct deletion must remove the present request and the restrictions: "+
+			"requestGone=%t stillRestricted=%t", requestGone, stillRestricted)
+	}
+}
+
+func TestBPNReleasePreservesRestrictionsForUnboundRequest(t *testing.T) {
+	// The request saved no Node UID and carries no finalizer. The operator can
+	// delete it, but it mutates no Node, so the restrictions stay.
+	request := bpnNewPendingSBR()
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, request)
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	ctx, cancel := context.WithTimeout(t.Context(), sbrparams.BPNRelease)
+	defer cancel()
+	if err := fixture.deleteSBRByUIDAndWait(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	cluster.mu.Lock()
+	requestGone := cluster.request == nil
+	stillRestricted := cluster.node.Spec.Unschedulable || len(cluster.node.Spec.Taints) > 0
+	cluster.mu.Unlock()
+	if !requestGone {
+		t.Fatal("the deletion must remove the request")
+	}
+	if !stillRestricted {
+		t.Fatal("a request without a saved Node UID must preserve the restrictions")
+	}
+}
+
+func TestBPNForcedReleaseReportsDeletionFailure(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, request)
+	cluster.requestDeleteErr = apierrors.NewForbidden(schema.GroupResource{Resource: "storagebasedremediations"},
+		request.GetName(), fmt.Errorf("denied"))
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	err := fixture.forceRemoveCleanupRequest(request)
+	if err == nil || !strings.Contains(err.Error(), string(request.GetUID())) {
+		t.Fatalf("a failed forced deletion must report the request: %v", err)
+	}
+	pauseRequests, _, pauseErr := unstructured.NestedStringSlice(fixture.nhc.Object, "spec", "pauseRequests")
+	if pauseErr != nil || len(pauseRequests) != 1 || pauseRequests[0] != bpnNHCPauseRequest {
+		t.Fatalf("a failed forced deletion must still pause NHC, got %v (%v)", pauseRequests, pauseErr)
+	}
+	cluster.mu.Lock()
+	requestKept := cluster.request != nil
+	stillRestricted := cluster.node.Spec.Unschedulable || len(cluster.node.Spec.Taints) > 0
+	cluster.mu.Unlock()
+	if !requestKept || !stillRestricted {
+		t.Fatalf("a failed deletion must keep the request and the restrictions: "+
+			"requestKept=%t stillRestricted=%t", requestKept, stillRestricted)
+	}
+}
+
+func TestBPNResumeLetsNHCClearItsRecordedRemediation(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnPauseCleanupNHC(bpnNewCleanupNHC(request))
+	cluster := bpnNewReleaseCluster(nhc, nil)
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	if !fixture.nhcPaused() {
+		t.Fatal("the NHC must carry the pause request before the resume")
+	}
+	if err := fixture.resumeCleanupNHC(); err != nil {
+		t.Fatal(err)
+	}
+	pauseRequests, _, err := unstructured.NestedStringSlice(fixture.nhc.Object, "spec", "pauseRequests")
+	if err != nil || len(pauseRequests) > 0 {
+		t.Fatalf("the resume must remove the pause request, got %v (%v)", pauseRequests, err)
+	}
+	phase, _, err := unstructured.NestedString(fixture.nhc.Object, "status", "phase")
+	if err != nil || phase != "Enabled" {
+		t.Fatalf("the resumed NHC must reach the Enabled phase, got %v (%v)", phase, err)
+	}
+	cluster.mu.Lock()
+	recordsRemediation := bpnNHCRecordsRemediation(cluster.nhc)
+	cluster.mu.Unlock()
+	if recordsRemediation {
+		t.Fatal("the resumed NHC must clear its recorded remediation")
+	}
+}
+
+func TestBPNActiveNHCClearsItsRecordBeforeRemoval(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnNewCleanupNHC(request)
+	cluster := bpnNewReleaseCluster(nhc, nil)
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	var failures []string
+	if !fixture.nhcReadyForRemoval(func(label string, operation func() error) {
+		if err := operation(); err != nil {
+			failures = append(failures, label+": "+err.Error())
+		}
+	}) {
+		t.Fatalf("an active NHC must clear its recorded remediation before the removal: %v", failures)
+	}
+	if len(failures) > 0 {
+		t.Fatalf("the record wait of an active NHC must succeed: %v", failures)
+	}
+	if bpnNHCRecordsRemediation(fixture.nhc) {
+		t.Fatal("the record wait must observe the cleared record")
+	}
+}
+
+func TestBPNResumeReportsAnExternalPauseRequest(t *testing.T) {
+	request := bpnNewBoundSBR(t)
+	nhc := bpnPauseCleanupNHC(bpnNewCleanupNHC(request))
+	if err := unstructured.SetNestedStringSlice(nhc.Object, []string{"external-actor"},
+		"spec", "pauseRequests"); err != nil {
+		t.Fatal(err)
+	}
+	cluster := bpnNewReleaseCluster(nhc, nil)
+	bpnUseReleaseAPI(t, cluster, nil, nil)
+	fixture := bpnNewReleaseFixture(t, cluster, nhc, request)
+	var failures []string
+	if fixture.nhcReadyForRemoval(func(label string, operation func() error) {
+		if err := operation(); err != nil {
+			failures = append(failures, label+": "+err.Error())
+		}
+	}) {
+		t.Fatal("a foreign pause request must stop the fixture removal")
+	}
+	if len(failures) != 1 || !strings.Contains(failures[0], "external pause request") {
+		t.Fatalf("the resume must report the external pause request: %v", failures)
 	}
 }

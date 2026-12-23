@@ -74,6 +74,109 @@ func bpnUniqueEndpoints(endpoints []sbrutils.BlockEndpoint) []sbrutils.BlockEndp
 	return result
 }
 
+// bpnResolveAPIOnHost resolves one API address through a prepared host connection.
+// A literal IP address needs no host lookup. A name resolves with getent ahosts on the host.
+func bpnResolveAPIOnHost(ctx context.Context, host sbrutils.BlockHost, value string) ([]sbrutils.BlockEndpoint, error) {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Hostname() == "" {
+		return nil, fmt.Errorf("invalid API address %q", value)
+	}
+
+	port := 443
+	if parsed.Port() != "" {
+		port, err = strconv.Atoi(parsed.Port())
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	hostname := parsed.Hostname()
+	if address := net.ParseIP(hostname); address != nil {
+		return []sbrutils.BlockEndpoint{{Address: address.String(), Port: port}}, nil
+	}
+
+	output, err := host.Run(ctx, sbrparams.BPNHostCall, "getent ahosts "+bpnQuote(hostname))
+	if err != nil {
+		return nil, fmt.Errorf("resolve the API name %s: %w", hostname, err)
+	}
+
+	var endpoints []sbrutils.BlockEndpoint
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 {
+			if address := net.ParseIP(fields[0]); address != nil {
+				endpoints = append(endpoints, sbrutils.BlockEndpoint{Address: address.String(), Port: port})
+			}
+		}
+	}
+
+	return endpoints, nil
+}
+
+// bpnNodeHost pairs a Node name with its prepared host connection.
+type bpnNodeHost struct {
+	name string
+	host sbrutils.BlockHost
+}
+
+// bpnResolveAPIOnEveryNode resolves one API address on every Node and unions the results.
+// One Node that resolves the address is sufficient, because the union enters every fault set.
+func bpnResolveAPIOnEveryNode(
+	ctx context.Context, hosts []bpnNodeHost, value string,
+) ([]sbrutils.BlockEndpoint, error) {
+	var endpoints []sbrutils.BlockEndpoint
+	var failures []error
+	for _, node := range hosts {
+		resolved, err := bpnResolveAPIOnHost(ctx, node.host, value)
+		if err == nil && len(resolved) == 0 {
+			err = fmt.Errorf("resolved no address")
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("node %s: %w", node.name, err))
+
+			continue
+		}
+		endpoints = append(endpoints, resolved...)
+	}
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no Node resolved the API address %s: %w", value, errors.Join(failures...))
+	}
+
+	return bpnUniqueEndpoints(endpoints), nil
+}
+
+// resolveRunnerAPI resolves one API address from the runner process. The
+// discovery tests can replace the resolver to exercise the Node fallback.
+func (test *bpnFixture) resolveRunnerAPI(ctx context.Context, value string) ([]sbrutils.BlockEndpoint, error) {
+	if test.runnerAPIResolver != nil {
+		return test.runnerAPIResolver(ctx, value)
+	}
+
+	return bpnResolveAPI(ctx, value)
+}
+
+// resolveInternalAPIFromClusterNodes resolves the internal API address on the
+// selected Nodes. The runner resolver can return no record for the internal API
+// name of the test cluster.
+func (test *bpnFixture) resolveInternalAPIFromClusterNodes(value string) ([]sbrutils.BlockEndpoint, error) {
+	hosts := test.nodeAPIHosts
+	if hosts == nil {
+		hosts = make([]bpnNodeHost, 0, len(test.nodes))
+		for _, node := range test.nodes {
+			hosts = append(hosts, bpnNodeHost{name: node.initial.Name, host: node.host})
+		}
+	}
+
+	return bpnResolveAPIOnEveryNode(test.ctx, hosts, value)
+}
+
+// bpnNodeFaultAPIEndpoints builds the API endpoint set of one Node's fault. The
+// set carries every commonly discovered address and the Node's own kubeconfig
+// addresses, without duplicates.
+func bpnNodeFaultAPIEndpoints(common, hostAPI []sbrutils.BlockEndpoint) []sbrutils.BlockEndpoint {
+	return bpnUniqueEndpoints(append(append([]sbrutils.BlockEndpoint{}, common...), hostAPI...))
+}
+
 func (test *bpnFixture) resolveNodeKubeconfigAPIEndpoints(node *bpnNode) ([]sbrutils.BlockEndpoint, error) {
 	command := "sudo sh -c " + bpnQuote("set -eu\n"+
 		"for file in /etc/kubernetes/kubeconfig /var/lib/kubelet/kubeconfig; do\n"+
@@ -85,36 +188,11 @@ func (test *bpnFixture) resolveNodeKubeconfigAPIEndpoints(node *bpnNode) ([]sbru
 
 	var result []sbrutils.BlockEndpoint
 	for _, server := range strings.Fields(output) {
-		parsed, parseErr := url.Parse(server)
-		if parseErr != nil || parsed.Hostname() == "" {
-			return nil, fmt.Errorf("host kubeconfig has an invalid API server address")
-		}
-
-		port := 443
-		if parsed.Port() != "" {
-			port, parseErr = strconv.Atoi(parsed.Port())
-			if parseErr != nil {
-				return nil, parseErr
-			}
-		}
-
-		if address := net.ParseIP(parsed.Hostname()); address != nil {
-			result = append(result, sbrutils.BlockEndpoint{Address: address.String(), Port: port})
-
-			continue
-		}
-
-		resolved, resolveErr := node.host.Run(test.ctx, sbrparams.BPNHostCall, "getent ahosts "+bpnQuote(parsed.Hostname()))
+		resolved, resolveErr := bpnResolveAPIOnHost(test.ctx, node.host, server)
 		if resolveErr != nil {
-			return nil, fmt.Errorf("resolve host API name %s: %w", parsed.Hostname(), resolveErr)
+			return nil, resolveErr
 		}
-
-		for _, line := range strings.Split(resolved, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) > 0 && net.ParseIP(fields[0]) != nil {
-				result = append(result, sbrutils.BlockEndpoint{Address: net.ParseIP(fields[0]).String(), Port: port})
-			}
-		}
+		result = append(result, resolved...)
 	}
 
 	if len(result) == 0 {
@@ -161,7 +239,7 @@ func (test *bpnFixture) execPod(ctx context.Context, pod *corev1.Pod,
 
 func (test *bpnFixture) apiEndpoints(ctx context.Context) ([]sbrutils.BlockEndpoint, error) {
 	var endpoints []sbrutils.BlockEndpoint
-	resolved, err := bpnResolveAPI(ctx, APIClient.Config.Host)
+	resolved, err := test.resolveRunnerAPI(ctx, APIClient.Config.Host)
 	if err != nil {
 		return nil, err
 	}
@@ -200,9 +278,21 @@ func (test *bpnFixture) apiEndpoints(ctx context.Context) ([]sbrutils.BlockEndpo
 			return nil, fmt.Errorf("the Infrastructure status.%s must expose its API address", field)
 		}
 
-		resolved, resolveErr := bpnResolveAPI(ctx, address)
+		resolved, resolveErr := test.resolveRunnerAPI(ctx, address)
 		if resolveErr != nil {
-			return nil, resolveErr
+			if field != "apiServerInternalURI" {
+				return nil, resolveErr
+			}
+			// The runner resolver can return no record for the internal API name of the
+			// test cluster. The fault must still cover the internal API path on every
+			// Node, so resolve the address on the cluster Nodes through the host calls.
+			runnerErr := resolveErr
+			resolved, resolveErr = test.resolveInternalAPIFromClusterNodes(address)
+			if resolveErr != nil {
+				return nil, fmt.Errorf(
+					"the internal API address %s must resolve from the runner or the cluster Nodes: %w: %w",
+					address, runnerErr, resolveErr)
+			}
 		}
 
 		endpoints = append(endpoints, resolved...)
@@ -234,7 +324,7 @@ func (test *bpnFixture) discoverAndCacheFaultEndpoints() {
 		hostAPI, hostAPIErr := test.resolveNodeKubeconfigAPIEndpoints(node)
 		test.skipOrFailOnPrerequisiteError(hostAPIErr, "host kubeconfig API endpoints must be discoverable")
 		network := sbrutils.BlockNetwork{
-			API:     bpnUniqueEndpoints(append(append([]sbrutils.BlockEndpoint{}, endpoints...), hostAPI...)),
+			API:     bpnNodeFaultAPIEndpoints(endpoints, hostAPI),
 			Storage: storage, Management: []string{parts[0]},
 		}
 		for _, peer := range test.nodes {

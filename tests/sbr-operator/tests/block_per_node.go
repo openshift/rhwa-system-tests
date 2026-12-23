@@ -82,10 +82,17 @@ type bpnFixture struct {
 	cleaning                   bool
 	prepared                   bool
 	disrupted                  bool
-	faultNodes                 map[*sbrutils.BlockNetworkFault]int
-	healthFaults               map[int]sbrutils.BlockFaultEvidence
-	released                   map[types.UID]time.Time
-	quietSince                 time.Time
+	// runnerAPIResolver overrides the runner-side API address resolution. It is
+	// nil in production and set by the discovery tests.
+	runnerAPIResolver func(context.Context, string) ([]sbrutils.BlockEndpoint, error)
+	// nodeAPIHosts overrides the Node host connections that the internal API
+	// fallback resolves on. It is nil in production and set by the discovery
+	// tests.
+	nodeAPIHosts []bpnNodeHost
+	faultNodes   map[*sbrutils.BlockNetworkFault]int
+	healthFaults map[int]sbrutils.BlockFaultEvidence
+	released     map[types.UID]time.Time
+	quietSince   time.Time
 }
 
 func bpnResource(kind string) dynamic.ResourceInterface {
