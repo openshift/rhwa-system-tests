@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -65,7 +66,7 @@ var _ = Describe("MDR Security - Namespace Boundary",
 			sweepMDRBoundaryNamespaces(ctx)
 		})
 
-		It("Verify the MDR controller ignores a foreign-namespace MachineDeletionRemediation",
+		DescribeTable("Verify the MDR controller ignores a foreign-namespace MachineDeletionRemediation",
 			reportxml.ID("2453"),
 			Label(
 				labels.TierResiliency,
@@ -75,14 +76,14 @@ var _ = Describe("MDR Security - Namespace Boundary",
 				labels.ComponentController,
 				labels.StabilityCandidate,
 			),
-			func() {
+			func(namespacePrefix string) {
 				By("Verifying the fake target node name does not belong to a real cluster node")
 
 				expectMDRBoundaryNodeAbsent(ctx)
 
 				By("Creating a foreign namespace")
 
-				namespace := createMDRBoundaryNamespace(ctx, mdrparams.ForeignNamespacePrefix)
+				namespace := createMDRBoundaryNamespace(ctx, namespacePrefix)
 				DeferCleanup(func() {
 					Expect(deleteMDRBoundaryNamespace(ctx, namespace)).To(Succeed(),
 						"cleanup of namespace %q must succeed", namespace.Name)
@@ -126,8 +127,12 @@ var _ = Describe("MDR Security - Namespace Boundary",
 						return getErr
 					}
 					if err := assertMDRBoundaryCRUntouched(liveCR); err != nil {
-						Expect(err).ToNot(HaveOccurred(),
-							"A pre-fix build processed the foreign-namespace MachineDeletionRemediation")
+						if errors.Is(err, errMDRBoundaryViolated) {
+							return StopTrying(
+								"A pre-fix build processed the foreign-namespace MachineDeletionRemediation").Wrap(err)
+						}
+
+						return err
 					}
 
 					found, err := hasMDRBoundaryEvent(ctx, foreignCR)
@@ -151,8 +156,10 @@ var _ = Describe("MDR Security - Namespace Boundary",
 						ctx, mdrparams.MDRBoundaryFakeNodeName, namespace.Name)
 				}, mdrparams.NamespaceBoundaryObservationWindow, mdrparams.DefaultPollInterval).Should(Succeed(),
 					"A foreign-namespace MachineDeletionRemediation must never be processed")
-			})
-
+			},
+			Entry("in a tenant namespace", mdrparams.ForeignNamespacePrefix),
+			Entry("in an untrusted openshift-* namespace", mdrparams.ForeignOpenShiftNamespacePrefix),
+		)
 		It("Verify the MDR controller honors a MachineDeletionRemediation in a trusted platform prefix namespace",
 			reportxml.ID("2453"),
 			Label(
@@ -364,6 +371,7 @@ func createMDRBoundaryNamespace(ctx context.Context, generateName string) *corev
 	namespace := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			GenerateName: generateName,
+			Labels:       map[string]string{mdrparams.BoundaryNamespaceLabel: "true"},
 		},
 	}
 	Expect(APIClient.Create(ctx, namespace)).To(Succeed(),
@@ -409,15 +417,11 @@ func deleteMDRBoundaryNamespace(ctx context.Context, namespace *corev1.Namespace
 // that was hard-killed before its DeferCleanup could run.
 func sweepMDRBoundaryNamespaces(ctx context.Context) {
 	nsList := &corev1.NamespaceList{}
-	err := APIClient.List(ctx, nsList)
+	err := APIClient.List(ctx, nsList, client.MatchingLabels{mdrparams.BoundaryNamespaceLabel: "true"})
 	Expect(err).ToNot(HaveOccurred(), "Failed to list namespaces for the boundary sweep")
 
 	for nsIdx := range nsList.Items {
 		leakedNamespace := &nsList.Items[nsIdx]
-		if !strings.HasPrefix(leakedNamespace.Name, mdrparams.ForeignNamespacePrefix) &&
-			!strings.HasPrefix(leakedNamespace.Name, mdrparams.WAOPrefixedNamespacePrefix) {
-			continue
-		}
 		if leakedNamespace.DeletionTimestamp != nil {
 			continue
 		}
@@ -447,6 +451,10 @@ func getMDRBoundaryCR(
 	return liveCR, nil
 }
 
+// errMDRBoundaryViolated marks an observed boundary violation, as opposed to
+// a failure to read the CR's state.
+var errMDRBoundaryViolated = errors.New("trusted-namespace boundary violated")
+
 // assertMDRBoundaryCRUntouched checks the invariants that distinguish an
 // ignored foreign-namespace CR from one a pre-fix controller processes: an
 // honored CR gains status conditions (the Processing condition is set before
@@ -458,8 +466,8 @@ func assertMDRBoundaryCRUntouched(liveCR *unstructured.Unstructured) error {
 	crName, namespace := liveCR.GetName(), liveCR.GetNamespace()
 
 	if finalizers := liveCR.GetFinalizers(); len(finalizers) > 0 {
-		return fmt.Errorf("foreign MachineDeletionRemediation %s/%s must not gain finalizers, got %v",
-			namespace, crName, finalizers)
+		return fmt.Errorf("%w: foreign MachineDeletionRemediation %s/%s must not gain finalizers, got %v",
+			errMDRBoundaryViolated, namespace, crName, finalizers)
 	}
 
 	conditions, found, err := unstructured.NestedSlice(liveCR.Object, "status", "conditions")
@@ -469,8 +477,8 @@ func assertMDRBoundaryCRUntouched(liveCR *unstructured.Unstructured) error {
 	}
 
 	if found && len(conditions) > 0 {
-		return fmt.Errorf("foreign MachineDeletionRemediation %s/%s must not gain status conditions, got %d",
-			namespace, crName, len(conditions))
+		return fmt.Errorf("%w: foreign MachineDeletionRemediation %s/%s must not gain status conditions, got %d",
+			errMDRBoundaryViolated, namespace, crName, len(conditions))
 	}
 
 	return nil

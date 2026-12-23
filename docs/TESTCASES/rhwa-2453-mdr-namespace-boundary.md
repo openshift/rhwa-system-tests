@@ -23,7 +23,11 @@ MachineHealthCheck creates MDR CRs as part of the supported MHC integration
 escalation). MDR has no admission webhook — the controller-side Gate is the
 enforcement of record and the only enforcement layer — so the specs create
 foreign-namespace CRs directly, exactly as a tenant with namespace edit can
-on any cluster. All three specs are **nondestructive by construction**: MDR
+on any cluster. The foreign-namespace check runs as a table with two
+entries — a tenant namespace and an untrusted `openshift-*` namespace, the
+latter catching a trusted prefix accidentally widened to all of
+`openshift-*` — and two more specs cover the honored path, for four specs in
+all. All four specs are **nondestructive by construction**: MDR
 treats a CR's name as the node it targets, and every CR they create targets
 the fake node `mdr-boundary-fake-node`, which the specs first prove does not
 exist, so no build — fixed or pre-fix — can ever look up or delete a Machine.
@@ -36,12 +40,15 @@ exist, so no build — fixed or pre-fix — can ever look up or delete a Machine
     boundary's only trust source; a pre-boundary binary fails closed without
     it, a pre-boundary manifest never sets it). A wrong build fails `BeforeAll`
     with the expected PR head instead of confusing spec timeouts.
-  - Controller-side enforcement against a foreign-namespace CR: the Gate's
-    `IgnoredUntrustedNamespace` warning event on the CR (the positive
-    acknowledgement — MDR's manager is the only CR reader, so it is always
-    observable, agent or not), and the CR never gaining a finalizer or status
-    conditions, during both the acknowledgement wait and the observation
-    window.
+  - Controller-side enforcement against a foreign-namespace CR, in two
+    namespace kinds (a table entry each): a tenant `mdr-namespace-boundary-*`
+    namespace and an untrusted `openshift-mdr-boundary-*` namespace — the
+    `openshift-*` entry catches a trusted prefix accidentally widened to all of
+    `openshift-*`. For each, the Gate's `IgnoredUntrustedNamespace` warning
+    event on the CR (the positive acknowledgement — MDR's manager is the only
+    CR reader, so it is always observable, agent or not), and the CR never
+    gaining a finalizer or status conditions, during both the acknowledgement
+    wait and the observation window.
   - The honored path in the two non-default trusted namespaces, proving the
     boundary does not over-block: CRs in a generated
     `openshift-workload-availability-*` namespace and in
@@ -61,7 +68,7 @@ exist, so no build — fixed or pre-fix — can ever look up or delete a Machine
   - Terminating foreign-CR finalizer release (MDR holds no finalizers) and
     the startup Preflight report. Covered upstream by the envtest boundary
     suite in PR #233.
-  - The SNR and SBR boundaries, covered by the sibling specs in
+  - The SNR and SBR boundaries, covered by the sibling specs (pending merge) in
     `tests/snr-operator/tests/namespace_boundary.go` and
     `tests/sbr-operator/tests/namespace_boundary.go`
     ([rhwa-system-tests PR #165](https://github.com/openshift/rhwa-system-tests/pull/165)
@@ -88,7 +95,7 @@ export ECO_TEST_LABELS='operator:mdr && stability:candidate'
 export WORKLOAD_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest
 ```
 
-The three specs in this file are the only ones in the MDR suite labeled
+The four specs in this file are the only ones in the MDR suite labeled
 `stability:candidate`, so `operator:mdr && stability:candidate` selects
 exactly them and nothing else.
 
@@ -104,9 +111,12 @@ start a workload pod or read the image.
    fast with the expected PR head).
 3. The fake node `mdr-boundary-fake-node` used by the specs does not exist in
    the cluster.
-4. Namespaces leaked from a previous hard-killed run
-   (`mdr-namespace-boundary-*` and `openshift-workload-availability-boundary-*`)
-   are swept before the suite starts.
+4. Namespaces leaked from a previous hard-killed run are swept before the
+   suite starts. The sweep selects by the `test.medik8s.io/mdr-namespace-boundary`
+   label this suite stamps on every namespace it creates
+   (`mdr-namespace-boundary-*`, `openshift-mdr-boundary-*` and
+   `openshift-workload-availability-boundary-*`), so it never deletes a
+   namespace it does not own regardless of name.
 5. The `openshift-machine-api` namespace exists or is created by the spec that
    needs it (it is a platform namespace and is never deleted).
 
@@ -120,12 +130,13 @@ Shared setup (`BeforeAll`):
 | 2 | `Verifying the deployed MDR build enforces the trusted-namespace boundary` | The deployment env contains `DEPLOYMENT_NAMESPACE`; otherwise `BeforeAll` fails with the expected PR head (#233, `7458dc70`) |
 | 3 | `Sweeping leaked namespace-boundary namespaces from previous runs` | Any leftover generated namespace is deleted and waited for |
 
-Spec 1 — `Verify the MDR controller ignores a foreign-namespace MachineDeletionRemediation`:
+Spec 1 — `Verify the MDR controller ignores a foreign-namespace MachineDeletionRemediation`
+(a `DescribeTable` that runs twice: `in a tenant namespace` and `in an untrusted openshift-* namespace`):
 
 | # | Step (`By` text) | Expected result |
 | - | ---------------- | --------------- |
 | 4 | `Verifying the fake target node name does not belong to a real cluster node` | No `Node` named `mdr-boundary-fake-node` exists; this safety check keeps the spec non-destructive on a pre-fix build |
-| 5 | `Creating a foreign namespace` | A generated `mdr-namespace-boundary-*` namespace is created |
+| 5 | `Creating a foreign namespace` | A generated `mdr-namespace-boundary-*` or `openshift-mdr-boundary-*` namespace is created, one per table entry |
 | 6 | `Creating a foreign-namespace MachineDeletionRemediation for the fake node` | The CR is persisted — MDR has no admission webhook, nothing denies the create, exactly like a tenant namespace on any cluster |
 | 7 | `Waiting for the controller to report that the foreign CR is ignored` | An `IgnoredUntrustedNamespace` warning event appears on the CR; a finalizer or status condition found during the wait is a terminal failure (a pre-fix build processed the CR), not a retryable state |
 | 8 | `Verifying the foreign CR is never processed` | For the full observation window (2 min) the CR gains no finalizer and no status conditions |
@@ -156,11 +167,12 @@ Spec 3 — `Verify the MDR controller honors a MachineDeletionRemediation in ope
 
 ## 7. Pass criteria
 
-- Three specs with `reportxml.ID("2453")` run and pass.
+- Four specs with `reportxml.ID("2453")` run and pass (the foreign check is a
+  two-entry table: a tenant namespace and an untrusted `openshift-*` namespace).
 - The `BeforeAll` build guard passes: the deployment sets
   `DEPLOYMENT_NAMESPACE`.
-- The foreign spec proves that a foreign-namespace CR is ignored rather than
-  honored:
+- Both foreign-namespace entries (tenant and untrusted `openshift-*`) prove
+  that a foreign-namespace CR is ignored rather than honored:
   - `IgnoredUntrustedNamespace` is emitted as a warning event on the CR.
   - The CR never gains a finalizer or status conditions, during both the
     acknowledgement wait and the observation window.
@@ -187,7 +199,7 @@ Spec 3 — `Verify the MDR controller honors a MachineDeletionRemediation in ope
   processes every namespace), which is why the foreign spec — not the honored
   specs — is the regression signal.
 
-Run all three only against the candidate build; the processed foreign CR is
+Run all four only against the candidate build; the processed foreign CR is
 the regression signal, not a flake. No failure mode can touch a real node or
 Machine.
 
@@ -213,7 +225,7 @@ The `Describe` carries:
 Label(labels.OperatorMDR, mdrparams.Label)
 ```
 
-All three specs carry:
+All four specs carry:
 
 ```go
 Label(
@@ -228,12 +240,34 @@ Label(
 
 ## 11. Running it standalone
 
-Run all three specs:
+Run all four specs:
 
 ```bash
 ginkgo -v --label-filter="operator:mdr && stability:candidate" \
     --focus="MDR Security - Namespace Boundary" ./tests/mdr-operator/...
 ```
+
+Follow the run from a separate terminal (read-only). On Fedora Linux:
+
+```bash
+watch -n 5 -d "oc get mdr -A; \
+    oc get events -A --field-selector reason=IgnoredUntrustedNamespace"
+```
+
+macOS has no `watch`; use a self-refreshing loop:
+
+```bash
+while true; do clear; \
+    oc get mdr -A; \
+    oc get events -A --field-selector reason=IgnoredUntrustedNamespace; \
+    sleep 5; done
+```
+
+The first block lists every `MachineDeletionRemediation` and its conditions:
+foreign-namespace CRs must stay condition-free; the trusted-namespace CRs must
+reach `RemediationCannotStartNodeNotFound`. The second block lists the
+`IgnoredUntrustedNamespace` events: one must appear for each foreign CR and none
+for the trusted CRs.
 
 ## 12. Implementation sketch
 
@@ -264,6 +298,6 @@ lines for the failure log, and waits for every generated object to be gone.
 
 ## 13. Documentation to update
 
-- `tests/mdr-operator/README.md` — the three specs are in the suite catalog
+- `tests/mdr-operator/README.md` — the four specs are in the suite catalog
   (section 12).
 - `docs/README.md` — no change; this is an operator-specific test case.

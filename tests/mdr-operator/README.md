@@ -207,10 +207,12 @@ Covers the trusted-namespace security boundary from machine-deletion-remediation
 escalation). MDR is the simplest of the boundary operators: it has no admission
 webhook — the controller-side Gate is the enforcement of record and the only
 enforcement layer — and no agent, so the specs create foreign-namespace CRs
-directly, exactly as a tenant with namespace edit can on any cluster. Three
+directly, exactly as a tenant with namespace edit can on any cluster. Four
 specs prove the two sides of the boundary end to end: a foreign-namespace CR is
 ignored (`IgnoredUntrustedNamespace` warning event, never any status
-condition), and CRs in the two non-default trusted namespaces — the
+condition) — tested in both a tenant namespace and an untrusted `openshift-*`
+namespace, the latter catching a trusted prefix accidentally widened to all of
+`openshift-*` — and CRs in the two non-default trusted namespaces — the
 `openshift-workload-availability` prefix and `openshift-machine-api`, where
 MachineHealthCheck creates MDR CRs — are honored through to the deterministic
 `RemediationCannotStartNodeNotFound` terminal state. All are nondestructive by

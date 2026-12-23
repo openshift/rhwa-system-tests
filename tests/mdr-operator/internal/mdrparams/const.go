@@ -145,6 +145,10 @@ const (
 	// boundary specs.
 	ForeignNamespacePrefix = "mdr-namespace-boundary-"
 
+	// ForeignOpenShiftNamespacePrefix generates openshift-* namespaces that
+	// are outside the trusted set, so a widened trusted prefix is caught.
+	ForeignOpenShiftNamespacePrefix = "openshift-mdr-boundary-"
+
 	// WAOPrefixedNamespacePrefix generates namespaces that match the
 	// openshift-workload-availability platform prefix the boundary trusts.
 	// The generated name keeps the prefix, so the GenerateName suffix cannot
@@ -209,4 +213,8 @@ const (
 	// MachineAPINamespace is the namespace holding Machine API resources, which MDR consumes
 	// and the must-gather image collects.
 	MachineAPINamespace = "openshift-machine-api"
+
+	// BoundaryNamespaceLabel marks the namespaces this suite creates, so the
+	// sweep never deletes a namespace it does not own.
+	BoundaryNamespaceLabel = "test.medik8s.io/mdr-namespace-boundary"
 )
