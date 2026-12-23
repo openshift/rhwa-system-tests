@@ -108,6 +108,53 @@ const (
 	// MDRNonExistentNodeTestName is the MDR CR name for the non-existent node test.
 	MDRNonExistentNodeTestName = "non-existent-node"
 
+	// Trusted-namespace boundary constants (CVE-2026-133354 / RHSB-2026-022).
+
+	// DeploymentNamespaceEnvVar is set on the controller-manager only by
+	// builds that enforce the trusted-namespace boundary: the boundary
+	// resolves it as the operator's own namespace - its only trust source -
+	// and fails closed without it. Pre-boundary builds neither set it nor
+	// fail without it.
+	DeploymentNamespaceEnvVar = "DEPLOYMENT_NAMESPACE"
+
+	// MDRBoundaryFakeNodeName is the fake node name used by every boundary
+	// spec. MDR treats a MachineDeletionRemediation CR's name as the node it
+	// targets, so the fake name makes every spec nondestructive on any
+	// build: honored CRs can only reach the RemediationCannotStartNodeNotFound
+	// terminal state, and no Machine is ever looked up or deleted.
+	MDRBoundaryFakeNodeName = "mdr-boundary-fake-node"
+
+	// IgnoredUntrustedNamespaceReason is the Kubernetes event reason emitted
+	// by the boundary Gate when the MDR controller ignores a
+	// foreign-namespace CR.
+	IgnoredUntrustedNamespaceReason = "IgnoredUntrustedNamespace"
+
+	// NamespaceBoundaryEventTimeout bounds the wait for the controller's
+	// IgnoredUntrustedNamespace warning event on a foreign-namespace CR.
+	NamespaceBoundaryEventTimeout = 2 * time.Minute
+
+	// NamespaceBoundaryObservationWindow is how long the foreign-namespace CR
+	// must stay untouched after the controller has acknowledged ignoring it.
+	NamespaceBoundaryObservationWindow = 2 * time.Minute
+
+	// NamespaceBoundaryNoEventWindow bounds the check that honored CRs never
+	// emit a boundary event.
+	NamespaceBoundaryNoEventWindow = 30 * time.Second
+
+	// ForeignNamespacePrefix generates the tenant namespaces for the
+	// boundary specs.
+	ForeignNamespacePrefix = "mdr-namespace-boundary-"
+
+	// ForeignOpenShiftNamespacePrefix generates openshift-* namespaces that
+	// are outside the trusted set, so a widened trusted prefix is caught.
+	ForeignOpenShiftNamespacePrefix = "openshift-mdr-boundary-"
+
+	// WAOPrefixedNamespacePrefix generates namespaces that match the
+	// openshift-workload-availability platform prefix the boundary trusts.
+	// The generated name keeps the prefix, so the GenerateName suffix cannot
+	// break the prefix match.
+	WAOPrefixedNamespacePrefix = "openshift-workload-availability-boundary-"
+
 	// ControllerLogWindow is the time window for searching controller logs.
 	ControllerLogWindow = 5 * time.Minute
 
@@ -166,4 +213,8 @@ const (
 	// MachineAPINamespace is the namespace holding Machine API resources, which MDR consumes
 	// and the must-gather image collects.
 	MachineAPINamespace = "openshift-machine-api"
+
+	// BoundaryNamespaceLabel marks the namespaces this suite creates, so the
+	// sweep never deletes a namespace it does not own.
+	BoundaryNamespaceLabel = "test.medik8s.io/mdr-namespace-boundary"
 )
