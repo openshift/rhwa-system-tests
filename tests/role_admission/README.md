@@ -56,26 +56,28 @@ Full specification: [docs/TESTCASES/rhwa-2453.md](../../docs/TESTCASES/rhwa-2453
   repaired to exactly these two fields.
 - **Cluster**: spec 1 any topology (targets a fake node); spec 2 needs 3+
   Ready masters
-- **Environment**: connected or disconnected; no NHC, SSH or storage needed
+- **Environment**: connected or disconnected; no NHC or SSH. Full SBR
+  agent-side coverage needs an RWX-compatible StorageClass (see
+  [SBR without RWX](#sbr-without-rwx-shared-storage)); otherwise the suite
+  falls back to the manager-side SBR boundary, or omit SBR with
+  `ROLE_ADMISSION_SKIP_SBR=true`
 
 ### Running it
 
 ```bash
 export KUBECONFIG=/absolute/path/to/kubeconfig
 export ECO_TEST_FEATURES=role_admission
-export ECO_TEST_LABELS='role-admission && stability:candidate'
+export ECO_TEST_LABELS='role-admission'
 export WORKLOAD_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest
 
 scripts/test-runner.sh
 ```
 
-Both specs are the only `stability:candidate` specs in this suite, so the
-label filter above selects exactly them. To run non-destructive spec 1 only,
-add `&& disruption:nondestructive` to `ECO_TEST_LABELS`. Or invoke ginkgo
-directly:
+To run non-destructive spec 1 only, add `&& disruption:nondestructive` to
+`ECO_TEST_LABELS`. Or invoke ginkgo directly:
 
 ```bash
-ginkgo -v --label-filter="role-admission && stability:candidate" \
+ginkgo -v --label-filter="role-admission" \
     --focus="Trusted Namespace Boundary" ./tests/role_admission/...
 ```
 
@@ -127,6 +129,6 @@ current four-operator behaviour, so nothing changes for existing runs:
 ```bash
 export KUBECONFIG=/absolute/path/to/kubeconfig
 export ROLE_ADMISSION_SKIP_SBR=true
-ginkgo -v --label-filter="role-admission && stability:candidate" \
+ginkgo -v --label-filter="role-admission" \
     --focus="Trusted Namespace Boundary" ./tests/role_admission/...
 ```

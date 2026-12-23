@@ -81,7 +81,6 @@ var _ = Describe("Workload Availability Security - Trusted Namespace Boundary",
 				labels.PlatformAny,
 				labels.FrequencyNightly,
 				labels.ComponentController,
-				labels.StabilityCandidate,
 			),
 			func() {
 				By("Verifying the fake target node name does not belong to a real cluster node")
@@ -117,7 +116,6 @@ var _ = Describe("Workload Availability Security - Trusted Namespace Boundary",
 				labels.PlatformAny,
 				labels.FrequencyNightly,
 				labels.ComponentController,
-				labels.StabilityCandidate,
 			),
 			func() {
 				// A regressed build honors the foreign CRs and remediates the
@@ -145,7 +143,6 @@ var _ = Describe("Workload Availability Security - Trusted Namespace Boundary",
 				Expect(err).ToNot(HaveOccurred(),
 					"Must read boot ID from target node %s", targetNodeName)
 				GinkgoWriter.Printf("Pre-test target boot ID: %s\n", oldBootID)
-
 				baseline := &nodeBaseline{
 					name:              targetNodeName,
 					bootID:            oldBootID,
@@ -252,6 +249,11 @@ func exerciseOperatorBoundary(
 		printBoundaryControllerLogs(ctx, operator, &createdTime, nodeName)
 	})
 
+	// The trusted-namespace gate emits no Event and leaves no status on an
+	// ignored CR: the denial log line is the only positive signal that the
+	// controller saw the CR and refused it. The Consistently check below
+	// proves the CR stays untouched; without the log wait a silent no-op
+	// (wrong deploy, hung reconcile) would look the same as a correct ignore.
 	By(fmt.Sprintf("%s: waiting for the controller to log the denial", operator.name))
 
 	Eventually(func() error {

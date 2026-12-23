@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -655,12 +656,21 @@ func sbrAgentPodsRunning(ctx context.Context) int {
 	return running
 }
 
+// errNoRWXCompatibleStorageClass is returned when StorageClasses list
+// successfully but none have a provisioner in RWXCompatibleProvisioners.
+// Callers may fall back to the manager-side SBR boundary for this error only;
+// API list failures must fail the suite instead of selecting that fallback.
+var errNoRWXCompatibleStorageClass = errors.New(
+	"no RWX-compatible StorageClass found: SBR's fs mode requires shared storage, " +
+		"and without spec.sharedStorageClass the config controller fails with " +
+		"\"no shared storage configured\" before creating the sbr-agent DaemonSet")
+
 // findRWXStorageClass returns the name of the first StorageClass whose
-// provisioner is known to support ReadWriteMany (or whose name contains
-// "nfs"), mirroring the SBR operator's own e2e discovery. SBR's fs mode
-// requires shared storage: without spec.sharedStorageClass the config
-// controller fails with "no shared storage configured" before ever creating
-// the sbr-agent DaemonSet.
+// provisioner is known to support ReadWriteMany. SBR's fs mode requires
+// shared storage: without spec.sharedStorageClass the config controller
+// fails with "no shared storage configured" before ever creating the
+// sbr-agent DaemonSet. Provisioner membership is the only signal — a class
+// name that merely contains "nfs" is not treated as RWX-capable.
 func findRWXStorageClass(ctx context.Context) (string, error) {
 	compatible := make(map[string]bool, len(roleadmissionparams.RWXCompatibleProvisioners))
 	for _, provisioner := range roleadmissionparams.RWXCompatibleProvisioners {
@@ -674,7 +684,7 @@ func findRWXStorageClass(ctx context.Context) (string, error) {
 
 	for scIdx := range storageClasses.Items {
 		sc := &storageClasses.Items[scIdx]
-		if compatible[sc.Provisioner] || strings.Contains(sc.Name, "nfs") {
+		if compatible[sc.Provisioner] {
 			GinkgoWriter.Printf("sbr-agent: using RWX-compatible StorageClass %s (provisioner %s)\n",
 				sc.Name, sc.Provisioner)
 
@@ -682,10 +692,7 @@ func findRWXStorageClass(ctx context.Context) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf(
-		"no RWX-compatible StorageClass found: SBR's fs mode requires shared storage, " +
-			"and without spec.sharedStorageClass the config controller fails with " +
-			"\"no shared storage configured\" before creating the sbr-agent DaemonSet")
+	return "", errNoRWXCompatibleStorageClass
 }
 
 // deferSBRCleanup registers the suite-level cleanup for the default
@@ -698,17 +705,21 @@ func deferSBRCleanup(ctx context.Context) {
 	DeferCleanup(func() {
 		By("DeferCleanup: deleting the StorageBasedRemediationConfig created by the boundary specs")
 
-		current := &unstructured.Unstructured{}
-		current.SetGroupVersionKind(sbrcGVK())
-		current.SetName(roleadmissionparams.DefaultSBRCName)
-		current.SetNamespace(medik8sparams.OperatorNs)
+		Eventually(func() error {
+			current := &unstructured.Unstructured{}
+			current.SetGroupVersionKind(sbrcGVK())
+			current.SetName(roleadmissionparams.DefaultSBRCName)
+			current.SetNamespace(medik8sparams.OperatorNs)
+			err := APIClient.Delete(ctx, current)
+			if err != nil && !k8serrors.IsNotFound(err) {
+				return err
+			}
 
-		if err := APIClient.Delete(ctx, current); err != nil && !k8serrors.IsNotFound(err) {
-			GinkgoWriter.Printf("WARNING: failed to delete StorageBasedRemediationConfig %s/%s: %v\n",
-				medik8sparams.OperatorNs, roleadmissionparams.DefaultSBRCName, err)
-
-			return
-		}
+			return nil
+		}, roleadmissionparams.RemediationCRDeletionTimeout, roleadmissionparams.DefaultPollInterval).
+			Should(Succeed(),
+				"Failed to delete StorageBasedRemediationConfig %s/%s during cleanup",
+				medik8sparams.OperatorNs, roleadmissionparams.DefaultSBRCName)
 
 		Eventually(func() bool {
 			live := &unstructured.Unstructured{}
@@ -742,7 +753,6 @@ func repairLeftoverSBRC(ctx context.Context, sbrcList *unstructured.Unstructured
 		}
 
 		needsRepair := false
-
 		shared, sharedFound, nestedErr := unstructured.NestedString(
 			sbrc.Object, "spec", "sharedStorageClass")
 		if nestedErr != nil || !sharedFound || shared == "" {
@@ -812,6 +822,13 @@ func ensureSBRAgentRunning(ctx context.Context) {
 	if len(sbrcList.Items) == 0 {
 		sharedStorageClass, scErr := findRWXStorageClass(ctx)
 		if scErr != nil {
+			// Only a successful list with no compatible class selects the
+			// manager-side fallback. An API failure must not look like
+			// "no RWX" — that would silently drop the agent-side SBR leg on
+			// a cluster that does have shared storage.
+			Expect(errors.Is(scErr, errNoRWXCompatibleStorageClass)).To(BeTrue(),
+				"failed to discover an RWX-compatible StorageClass for the sbr-agent: %v", scErr)
+
 			// No RWX-capable StorageClass and no running agent: the SBR
 			// operator cannot deploy the sbr-agent on this cluster at all,
 			// so the StorageBasedRemediation leg is vacuously enforced
@@ -897,17 +914,20 @@ func printUnstructuredYaml(message string, obj *unstructured.Unstructured) {
 // for teardown of the foreign CRs and for pre-cleaning stale CRs in the
 // operator namespace.
 func deleteBoundaryCR(ctx context.Context, operator boundaryOperator, crName, namespace string) {
-	current := &unstructured.Unstructured{}
-	current.SetGroupVersionKind(operator.gvk())
-	current.SetName(crName)
-	current.SetNamespace(namespace)
+	Eventually(func() error {
+		current := &unstructured.Unstructured{}
+		current.SetGroupVersionKind(operator.gvk())
+		current.SetName(crName)
+		current.SetNamespace(namespace)
+		err := APIClient.Delete(ctx, current)
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return err
+		}
 
-	if err := APIClient.Delete(ctx, current); err != nil && !k8serrors.IsNotFound(err) {
-		GinkgoWriter.Printf("WARNING: failed to delete %s %s/%s: %v\n",
-			operator.kind, namespace, crName, err)
-
-		return
-	}
+		return nil
+	}, roleadmissionparams.RemediationCRDeletionTimeout, roleadmissionparams.DefaultPollInterval).
+		Should(Succeed(),
+			"Failed to delete %s %s/%s during cleanup", operator.kind, namespace, crName)
 
 	Eventually(func() bool {
 		liveCR := &unstructured.Unstructured{}
