@@ -18,6 +18,8 @@ for the person running the test, not for the test itself.
 | ------ | ------- | ----------- |
 | [`snr-watch.sh`](snr-watch.sh) | Nodes (`Ready`, cordon, boot ID, taint keys), `SelfNodeRemediation` and `NodeHealthCheck` CRs, the live `minPeersForRemediation`, and the agent pods with their ages | [`rhwa-1972`](../../docs/TESTCASES/rhwa-1972.md) — suits any destructive SNR spec |
 | [`sbr-watch.sh`](sbr-watch.sh) | Full Node UIDs and boot IDs, storage and rejoin conditions, cordons, rejoin ownership, exact taint values, SBR request conditions and acceptance and OOS confirmation times, and namespace Pods | [RHWA-2092](../../docs/TESTCASES/rhwa-2092.md) |
+| [`medik8s-controller-logs.sh`](medik8s-controller-logs.sh) | Live controller-manager logs for the remediation operators (FAR, SNR, SBR, MDR by default), filtered to the trusted-namespace gate's `Ignoring <Kind> in untrusted namespace` denial lines | [`rhwa-2453`](../../docs/TESTCASES/rhwa-2453.md) — the live signal that a controller *ignored* a foreign-namespace CR |
+| [`medik8s-webhook-logs.sh`](medik8s-webhook-logs.sh) | Live controller-manager logs for any medik8s operator, filtered to webhook/admission lines, plus the kube-apiserver audit log | [`rhwa-pr-411`](../../docs/TESTCASES/rhwa-pr-411.md) — the only live signal for an admission webhook *rejection*, since a denied create leaves no CR and no Event |
 
 ## `snr-watch.sh`
 
@@ -83,6 +85,98 @@ During release, the ownership annotation disappears and the pending condition cl
 
 The script marks changed lines with `*`. Missing fields appear as `<unset>`, and failed API reads have explicit messages.
 The display provides diagnostics. It cannot establish that a transient CR or taint never existed between reads.
+
+## `medik8s-controller-logs.sh`
+
+```bash
+tools/watch/medik8s-controller-logs.sh                     # far snr sbr mdr, denials only
+tools/watch/medik8s-controller-logs.sh snr sbr             # a subset
+tools/watch/medik8s-controller-logs.sh --raw               # all log lines, no filter
+tools/watch/medik8s-controller-logs.sh --grep 'incorrect-node-name'
+tools/watch/medik8s-controller-logs.sh all                 # every medik8s operator incl. nhc/nmo
+```
+
+Follows the controller-manager logs of the workload-availability remediation
+operators in one terminal, every line prefixed with its operator. By default
+it shows **only the trusted-namespace denials** — the
+`Ignoring <Kind> in untrusted namespace` lines every controller's gate logs
+before its real reconciler runs — so during a boundary spec run
+([rhwa-2453](../../docs/TESTCASES/rhwa-2453.md)) what scrolls by is exactly
+the set of controllers acknowledging that they ignored the foreign-namespace
+CRs:
+
+```
+[snr] [pod/self-node-remediation-controller-manager-5c4d67db59-tdhmr/manager] 2026-12-18T23:50:27Z	INFO	controller.SelfNodeRemediation	Ignoring SelfNodeRemediation in untrusted namespace	{"namespace": "namespace-boundary-x7k2p", "name": "incorrect-node-name"}
+```
+
+Silence from an operator whose CR was just created is the regression signal;
+`--raw` exposes what the controller did instead (reconcile noise naming the
+foreign CR, finalizers, NodeNotFound conditions). It is a log tail, not a
+periodic snapshot, so it already follows (`-f`) and has no `--loop` mode.
+
+Tails **every pod** behind each Deployment — SNR and FAR run two replicas,
+only the leader reconciles, and leadership can move mid-run, so
+`oc logs deploy/x` can silently miss the replica that logged the denial. Pods
+are resolved once at startup; a controller pod that restarts mid-run stops
+being followed, so re-run the script if that happens. An operator whose
+Deployment is missing (not installed) is reported, not silently skipped.
+
+SBR is special: its `StorageBasedRemediation` reconciler — the component with
+the gate — does not run in the controller-manager at all; it runs in the
+**sbr-agent DaemonSet**, which the SBR config controller creates only when a
+`StorageBasedRemediationConfig` CR exists. The agent pods are tailed too,
+prefixed `[sbr-agent]`; when no agent DaemonSet exists the tool says so,
+because then no SBR component watches `StorageBasedRemediation` CRs and no
+denial can ever be logged.
+
+Requires `oc`, `grep` and `awk`; runs on Fedora Linux and macOS (bash 3.2)
+alike. `MEDIK8S_WATCH_NS` overrides the namespace.
+
+## `medik8s-webhook-logs.sh`
+
+```bash
+tools/watch/medik8s-webhook-logs.sh snr              # filtered, follow
+tools/watch/medik8s-webhook-logs.sh snr --raw        # unfiltered, follow
+tools/watch/medik8s-webhook-logs.sh all              # every known operator, prefixed
+```
+
+An admission webhook rejection is a synchronous response from the apiserver back to the
+caller: the denied object never reaches etcd (no CR to `oc get`) and never emits a cluster
+Event. So the state-snapshot scripts above have nothing to show for it — this script tails
+the operator's controller-manager pod directly instead, which is the only place the
+rejection is visible live. It is a log tail, not a periodic snapshot, so it does not pair
+with `watch -d` and has no `--loop` mode; it already follows (`-f`).
+
+Accepts one of `snr far mdr nhc nmo sbr all` and maps it to that operator's
+controller-manager `Deployment` (all of them currently live in the same
+`openshift-workload-availability` namespace — override with `MEDIK8S_WATCH_NS`). By default
+it greps for `webhook|admission|denied|rejected|trusted namespace` (case-insensitive) across
+all containers in the pod; `--raw` disables the filter. `all` tails every operator in the
+background with `[operator]` prefixes and cleans up on Ctrl-C.
+
+### The audit-log half
+
+Pod logs alone cannot show an admission *decision* — a controller-runtime webhook logs only
+that validation ran (`validate create {"name": ...}`), never the allow/deny or the rejection
+message. That text is recorded in the **kube-apiserver audit log** instead, one file per
+control-plane node, and the request can land on any master behind the API load balancer —
+so the tool tails all of them, prefixed `[audit/<node>]`:
+
+```
+[audit/ip-10-0-2-62] 2026-12-16T19:41:54.256881Z create tool-verify-audit/tool-verify-fake-node -> 403 Forbidden: admission webhook "vselfnoderemediation.kb.io" denied the request: SelfNodeRemediation "tool-verify-fake-node" is only allowed to be created in trusted namespaces: ...
+```
+
+Scoped to any apiGroup containing `medik8s.io`, dropping routine `list`/`watch` successes
+(the operators' own informer traffic) while keeping every create/update/delete and any
+failure. Audit entries appear up to one `--audit-interval` (default 5s) after the event.
+
+`oc adm node-logs --path=` has no follow or tail for file logs, so the tool polls the
+kubelet's log endpoint over HTTPS with incremental `Range` requests — a 1-byte probe reads
+the current size from the `Content-Range` header, then each poll fetches only the bytes
+appended since the last one; the 100MB+ file is never re-downloaded. This needs
+`system:node-admins`-level access (the same as `oc adm node-logs`), plus `curl`, `jq` and
+`openssl` for the kubeconfig credential extraction; without them the audit half skips with
+a message and the pod-log half still works (`--no-audit` disables it explicitly).
 
 ## Adding one
 

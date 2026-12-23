@@ -350,6 +350,14 @@ concurrently -- both reboot and recover independently.
 - **Standalone**: `ginkgo --label-filter="snr" --focus="simultaneously" ./tests/snr-operator/...`
 - **Pass criteria**: Both nodes rebooted (boot IDs changed), creation timestamps unchanged (not deleted/recreated), both recovered to Ready state
 
+### 22. Moved: Trusted Namespace Boundary ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
+
+The cross-operator trusted-namespace boundary specs that used to live in this
+suite moved to their own suite, `tests/role_admission`, because they exercise
+FAR, SNR, SBR and MDR together. See
+[tests/role_admission/README.md](../role_admission/README.md) and
+[docs/TESTCASES/rhwa-2453.md](../../docs/TESTCASES/rhwa-2453.md).
+
 ### 20. Verify an Isolated SNR Agent Honours the Configured minPeersForRemediation ([RHWA-1972](https://redhat.atlassian.net/browse/RHWA-1972))
 
 Regression test for [RHWA-1872](https://redhat.atlassian.net/browse/RHWA-1872):
