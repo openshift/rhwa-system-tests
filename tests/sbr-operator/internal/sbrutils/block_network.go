@@ -56,6 +56,14 @@ type BlockNetworkFault struct {
 	reachableAPI map[int][]BlockEndpoint
 }
 
+const blockProbeBatchCall = 20 * time.Second
+
+type blockTransportProbe struct {
+	pid       int
+	endpoint  BlockEndpoint
+	available bool
+}
+
 var blockBootServiceName = regexp.MustCompile(`^[A-Za-z0-9_.:-]+(@[A-Za-z0-9_.:-]+)?\.service$`)
 
 // NewBlockNetworkFault validates discovered destinations without changing the host.
@@ -192,19 +200,17 @@ func (fault *BlockNetworkFault) Prepare(ctx context.Context) error {
 		}
 	}
 
+	// Each namespace needs at least one reachable API endpoint at baseline.
+	passed, _ := fault.probeTransports(ctx, fault.apiProbes(true))
+	if fault.reachableAPI == nil {
+		fault.reachableAPI = map[int][]BlockEndpoint{}
+	}
+
+	for _, probe := range passed {
+		fault.reachableAPI[probe.pid] = append(fault.reachableAPI[probe.pid], probe.endpoint)
+	}
+
 	for _, pid := range fault.network.NamespacePIDs {
-		for _, endpoint := range fault.network.API {
-			if err := fault.probeTransport(ctx, pid, endpoint, true); err != nil {
-				continue
-			}
-
-			if fault.reachableAPI == nil {
-				fault.reachableAPI = map[int][]BlockEndpoint{}
-			}
-
-			fault.reachableAPI[pid] = append(fault.reachableAPI[pid], endpoint)
-		}
-
 		if len(fault.reachableAPI[pid]) == 0 {
 			return &BlockPrerequisiteError{Reason: fmt.Sprintf("network namespace %d cannot reach any API endpoint", pid)}
 		}
@@ -273,15 +279,9 @@ func (fault *BlockNetworkFault) Confirm(ctx context.Context) error {
 		return fmt.Errorf("check installed %s rules: %w", fault.kind, err)
 	}
 
+	var probes []blockTransportProbe
 	if fault.kind != BlockStorageLoss && fault.kind != BlockStorageTimeout {
-		apiAvailable := fault.kind != BlockAPILoss && fault.kind != BlockSingletonIsolation
-		for _, pid := range fault.network.NamespacePIDs {
-			for _, endpoint := range fault.network.API {
-				if err := fault.probeTransport(ctx, pid, endpoint, apiAvailable); err != nil {
-					return err
-				}
-			}
-		}
+		probes = fault.apiProbes(fault.kind != BlockAPILoss && fault.kind != BlockSingletonIsolation)
 	}
 
 	if fault.kind == BlockGroupPartition || fault.kind == BlockSingletonIsolation {
@@ -290,10 +290,12 @@ func (fault *BlockNetworkFault) Confirm(ctx context.Context) error {
 				continue
 			}
 
-			if err := fault.probeTransport(ctx, 1, BlockEndpoint{Address: address, Port: 10250}, false); err != nil {
-				return err
-			}
+			probes = append(probes, blockTransportProbe{pid: 1, endpoint: BlockEndpoint{Address: address, Port: 10250}})
 		}
+	}
+
+	if _, err := fault.probeTransports(ctx, probes); err != nil {
+		return err
 	}
 
 	script := "set -eu\ncount=0\n"
@@ -357,12 +359,15 @@ func (fault *BlockNetworkFault) Restore(ctx context.Context) error {
 	}
 
 	if fault.kind != BlockStorageLoss && fault.kind != BlockStorageTimeout {
+		var probes []blockTransportProbe
 		for _, pid := range fault.network.NamespacePIDs {
 			for _, endpoint := range fault.availableEndpoints(pid) {
-				if err := fault.probeTransport(ctx, pid, endpoint, true); err != nil {
-					return fmt.Errorf("check restored API transport: %w", err)
-				}
+				probes = append(probes, blockTransportProbe{pid: pid, endpoint: endpoint, available: true})
 			}
+		}
+
+		if _, err := fault.probeTransports(ctx, probes); err != nil {
+			return fmt.Errorf("check restored API transport: %w", err)
 		}
 	}
 
@@ -373,15 +378,20 @@ func (fault *BlockNetworkFault) Restore(ctx context.Context) error {
 
 // ProbeAPI checks discovered API destinations from the host and current namespaces.
 func (fault *BlockNetworkFault) ProbeAPI(ctx context.Context) error {
+	_, err := fault.probeTransports(ctx, fault.apiProbes(true))
+
+	return err
+}
+
+func (fault *BlockNetworkFault) apiProbes(available bool) []blockTransportProbe {
+	probes := make([]blockTransportProbe, 0, len(fault.network.NamespacePIDs)*len(fault.network.API))
 	for _, pid := range fault.network.NamespacePIDs {
 		for _, endpoint := range fault.network.API {
-			if err := fault.probeTransport(ctx, pid, endpoint, true); err != nil {
-				return err
-			}
+			probes = append(probes, blockTransportProbe{pid: pid, endpoint: endpoint, available: available})
 		}
 	}
 
-	return nil
+	return probes
 }
 
 func (fault *BlockNetworkFault) availableEndpoints(pid int) []BlockEndpoint {
@@ -392,24 +402,72 @@ func (fault *BlockNetworkFault) availableEndpoints(pid int) []BlockEndpoint {
 	return fault.reachableAPI[1]
 }
 
-func (fault *BlockNetworkFault) probeTransport(
-	ctx context.Context, pid int, endpoint BlockEndpoint, available bool,
-) error {
-	command := "exec 3<>/dev/tcp/" + endpoint.Address + "/" + strconv.Itoa(endpoint.Port)
-	script := "sudo nsenter --target " + strconv.Itoa(pid) + " --net -- timeout 3 bash -c " + blockShellQuote(command)
-	if !available {
-		// A missing namespace or command must not satisfy a failed-transport assertion.
-		script = "sudo sh -c " + blockShellQuote("set -eu\ntest -e /proc/"+strconv.Itoa(pid)+"/ns/net\n"+
-			"set +e\n"+strings.TrimPrefix(script, "sudo ")+"\nresult=$?\nset -e\n"+
-			"test \"$result\" -eq 1 -o \"$result\" -eq 124\n")
+func (fault *BlockNetworkFault) probeTransports(
+	ctx context.Context, probes []blockTransportProbe,
+) ([]blockTransportProbe, error) {
+	if len(probes) == 0 {
+		return nil, nil
 	}
 
-	if _, err := fault.host.Run(ctx, blockHostCall, script); err != nil {
-		return fmt.Errorf("transport to %s:%d in network namespace %d must have available=%t: %w",
-			endpoint.Address, endpoint.Port, pid, available, err)
+	var script strings.Builder
+	script.WriteString(`probe() {
+    pid=$1 address=$2 port=$3 expected=$4
+    if [ "$expected" = false ] && ! test -e "/proc/$pid/ns/net"; then
+        actual=missing-namespace
+    else
+        nsenter --target "$pid" --net -- timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$address" "$port" >/dev/null 2>&1
+        status=$?
+        case "$status" in
+            0) actual=true ;;
+            1|124) actual=false ;;
+            *) actual=exit-$status ;;
+        esac
+    fi
+    printf '%s %s %s %s %s\n' "$pid" "$address" "$port" "$expected" "$actual"
+}
+`)
+	for _, probe := range probes {
+		fmt.Fprintf(&script, "probe %d %s %d %t &\n", probe.pid, blockShellQuote(probe.endpoint.Address),
+			probe.endpoint.Port, probe.available)
 	}
 
-	return nil
+	script.WriteString("wait\n")
+	output, runErr := fault.host.Run(ctx, blockProbeBatchCall, "sudo sh -c "+blockShellQuote(script.String()))
+	results := make(map[string][]string, len(probes))
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 5 {
+			key := strings.Join(fields[:4], " ")
+			results[key] = append(results[key], fields[4])
+		}
+	}
+
+	var passed []blockTransportProbe
+	var failures []error
+	for _, probe := range probes {
+		key := fmt.Sprintf("%d %s %d %t", probe.pid, probe.endpoint.Address, probe.endpoint.Port, probe.available)
+		actual := "no result"
+		if statuses := results[key]; len(statuses) > 0 {
+			actual = statuses[0]
+			results[key] = statuses[1:]
+		}
+
+		if runErr == nil && actual == strconv.FormatBool(probe.available) {
+			passed = append(passed, probe)
+
+			continue
+		}
+
+		pairErr := runErr
+		if pairErr == nil {
+			pairErr = fmt.Errorf("actual=%s", actual)
+		}
+
+		failures = append(failures, fmt.Errorf("transport to %s:%d in network namespace %d must have available=%t: %w",
+			probe.endpoint.Address, probe.endpoint.Port, probe.pid, probe.available, pairErr))
+	}
+
+	return passed, errors.Join(failures...)
 }
 
 func (fault *BlockNetworkFault) familyNeeded(tool string) bool {
@@ -675,12 +733,8 @@ func (fault *BlockNetworkFault) confirmLatency(ctx context.Context) error {
 		}
 	}
 
-	for _, pid := range fault.network.NamespacePIDs {
-		for _, endpoint := range fault.network.API {
-			if err := fault.probeTransport(ctx, pid, endpoint, true); err != nil {
-				return err
-			}
-		}
+	if err := fault.ProbeAPI(ctx); err != nil {
+		return err
 	}
 
 	if fault.evidence.ActiveAt.IsZero() {
