@@ -492,7 +492,12 @@ type bpnCRISandbox struct {
 	Metadata struct {
 		UID string `json:"uid"`
 	} `json:"metadata"`
+	Annotations map[string]string `json:"annotations"`
 }
+
+// bpnCNIResultAnnotation is the annotation that CRI-O uses to publish the CNI
+// result of a sandbox. Its interfaces name the sandbox network namespace path.
+const bpnCNIResultAnnotation = "io.kubernetes.cri-o.CNIResult"
 
 func bpnReadySandboxID(sandboxes []bpnCRISandbox, podUID types.UID) (string, error) {
 	sandboxID := ""
@@ -507,6 +512,159 @@ func bpnReadySandboxID(sandboxes []bpnCRISandbox, podUID types.UID) (string, err
 	}
 
 	return sandboxID, nil
+}
+
+// bpnSandboxInspection is the part of the crictl inspectp output that identifies
+// the sandbox network namespace. Older CRI-O versions expose the sandbox PID in
+// info.pid. Newer versions omit it and name the network namespace path in the
+// sandbox runtime spec instead.
+type bpnSandboxInspection struct {
+	Info struct {
+		PID         int `json:"pid"`
+		RuntimeSpec struct {
+			Linux struct {
+				Namespaces []struct {
+					Type string `json:"type"`
+					Path string `json:"path"`
+				} `json:"namespaces"`
+			} `json:"linux"`
+		} `json:"runtimeSpec"`
+	} `json:"info"`
+}
+
+// bpnInspectIdentity reads the identity candidates from one crictl inspectp
+// output. It returns the sandbox PID when the output carries it, the network
+// namespace path of the sandbox runtime spec otherwise, and a problem line for
+// the final gate error when a source is unusable.
+func bpnInspectIdentity(inspection string) (int, string, string) {
+	var parsed bpnSandboxInspection
+	if err := json.Unmarshal([]byte(inspection), &parsed); err != nil {
+		return 0, "", "the inspectp output: " + err.Error()
+	}
+	if parsed.Info.PID > 1 {
+		return parsed.Info.PID, "", ""
+	}
+	pidProblem := "the inspectp info.pid field: missing"
+	for _, namespace := range parsed.Info.RuntimeSpec.Linux.Namespaces {
+		if namespace.Type == "network" && namespace.Path != "" {
+			return 0, namespace.Path, pidProblem
+		}
+	}
+
+	return 0, "", pidProblem
+}
+
+// bpnCNINetnsPath returns the network namespace path that the CNI result
+// annotation of one sandbox names. The annotation lists the CNI interfaces and
+// their sandbox namespace paths.
+func bpnCNINetnsPath(sandboxes []bpnCRISandbox, sandboxID string) string {
+	for _, sandbox := range sandboxes {
+		if sandbox.ID != sandboxID {
+			continue
+		}
+		result, found := sandbox.Annotations[bpnCNIResultAnnotation]
+		if !found {
+			return ""
+		}
+		var cni struct {
+			Result struct {
+				Interfaces []struct {
+					Sandbox string `json:"sandbox"`
+				} `json:"interfaces"`
+			} `json:"result"`
+			Interfaces []struct {
+				Sandbox string `json:"sandbox"`
+			} `json:"interfaces"`
+		}
+		if json.Unmarshal([]byte(result), &cni) != nil {
+			return ""
+		}
+		for _, entry := range cni.Interfaces {
+			if entry.Sandbox != "" {
+				return entry.Sandbox
+			}
+		}
+		for _, entry := range cni.Result.Interfaces {
+			if entry.Sandbox != "" {
+				return entry.Sandbox
+			}
+		}
+
+		return ""
+	}
+
+	return ""
+}
+
+// bpnNetnsPID returns one live process PID inside the network namespace that the
+// path names. The namespace inode of the path matches the net namespace link of
+// every process in it.
+func bpnNetnsPID(ctx context.Context, host sbrutils.BlockHost, netnsPath string) (int, error) {
+	script := "t=$(stat -Lc %i \"$1\" 2>/dev/null)\n" +
+		"[ -n \"$t\" ] || exit 1\n" +
+		"for p in /proc/[0-9]*; do\n" +
+		"l=$(readlink \"$p/ns/net\" 2>/dev/null)\n" +
+		"[ \"$l\" = \"net:[$t]\" ] && echo \"${p#/proc/}\"\n" +
+		"done | sort -n | head -n 1\n"
+	output, err := host.Run(ctx, sbrparams.BPNHostCall,
+		"sudo sh -c "+bpnQuote(script)+" sh "+bpnQuote(netnsPath))
+	if err != nil {
+		return 0, fmt.Errorf("resolve the sandbox network namespace %s: %w", netnsPath, err)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(output))
+	if convErr != nil || pid <= 1 {
+		return 0, fmt.Errorf("the sandbox network namespace %s holds no live process", netnsPath)
+	}
+
+	return pid, nil
+}
+
+// bpnPodNetnsPID reads the sandbox network namespace identity of one pod and
+// returns a live process PID inside that namespace. The inspectp PID comes
+// first, then the network namespace path of the inspectp runtime spec, then the
+// path of the CNI result annotation of the sandbox. Every failed source falls
+// through to the next one. The gate blocks only when every source failed, and
+// the final error names each attempted source with its problem.
+func bpnPodNetnsPID(
+	ctx context.Context, host sbrutils.BlockHost, sandboxes []bpnCRISandbox, sandboxID string,
+	pod *corev1.Pod,
+) (int, error) {
+	var problems []string
+	pid, netnsPath := 0, ""
+	output, inspectErr := host.Run(ctx, sbrparams.BPNHostCall, "sudo crictl inspectp "+bpnQuote(sandboxID))
+	if inspectErr != nil {
+		problems = append(problems, "the inspectp command: "+inspectErr.Error())
+	} else {
+		var inspectProblem string
+		pid, netnsPath, inspectProblem = bpnInspectIdentity(output)
+		if inspectProblem != "" {
+			problems = append(problems, inspectProblem)
+		}
+	}
+	if pid > 1 {
+		return pid, nil
+	}
+	if netnsPath != "" {
+		pathPID, pathErr := bpnNetnsPID(ctx, host, netnsPath)
+		if pathErr == nil {
+			return pathPID, nil
+		}
+		problems = append(problems, "the runtime spec network namespace: "+pathErr.Error())
+	} else {
+		problems = append(problems, "the runtime spec network namespace: missing")
+	}
+	cniPath := bpnCNINetnsPath(sandboxes, sandboxID)
+	if cniPath != "" {
+		cniPID, cniErr := bpnNetnsPID(ctx, host, cniPath)
+		if cniErr == nil {
+			return cniPID, nil
+		}
+		problems = append(problems, "the CNI result annotation: "+cniErr.Error())
+	} else {
+		problems = append(problems, "the CNI result annotation: missing")
+	}
+
+	return 0, fmt.Errorf("the Pod %s sandbox PID unavailable: %s", pod.UID, strings.Join(problems, " | "))
 }
 
 func (test *bpnFixture) currentNamespacePIDs(ctx context.Context, index int, required bool) ([]int, error) {
@@ -559,20 +717,11 @@ func (test *bpnFixture) currentNamespacePIDs(ctx context.Context, index int, req
 			continue
 		}
 
-		output, inspectErr := test.nodes[index].host.Run(ctx, sbrparams.BPNHostCall,
-			"sudo crictl inspectp "+bpnQuote(sandboxID))
-		if inspectErr != nil {
-			return nil, inspectErr
+		pid, pidErr := bpnPodNetnsPID(ctx, test.nodes[index].host, sandboxes.Items, sandboxID, &pod)
+		if pidErr != nil {
+			return nil, pidErr
 		}
-		var inspection struct {
-			Info struct {
-				PID int `json:"pid"`
-			} `json:"info"`
-		}
-		if err := json.Unmarshal([]byte(output), &inspection); err != nil || inspection.Info.PID <= 1 {
-			return nil, fmt.Errorf("the Pod %s sandbox PID unavailable", pod.UID)
-		}
-		result = append(result, inspection.Info.PID)
+		result = append(result, pid)
 	}
 
 	return result, nil
