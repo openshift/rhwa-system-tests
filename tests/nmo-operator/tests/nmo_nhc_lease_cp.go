@@ -58,7 +58,6 @@ var _ = Describe("NMO+NHC Node Lease Interop on Control-Plane",
 		labels.PlatformAny,
 		labels.FrequencyWeekly,
 		labels.ComponentRemediation,
-		labels.StabilityCandidate,
 	),
 	func() {
 		var (
