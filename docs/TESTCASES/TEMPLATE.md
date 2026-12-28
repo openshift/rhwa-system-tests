@@ -155,7 +155,7 @@ Label(
 > `ECO_TEST_LABELS` expressions such as `operator:nhc && tier:smoke`, and a spec
 > missing its operator label is silently skipped by those runs. Every **new**
 > default-lane spec must also include `labels.StabilityCandidate`.
-> Do not add it for upgrade / interop /
+> Do not add it for upgrade /
 > disconnected-only workflows. Add frequency, disruption, platform, and topology
 > whenever the test is constrained on that axis, and keep them consistent with
 > section 4. Constants only, from `tests/internal/labels` — never a bare string

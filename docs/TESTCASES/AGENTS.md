@@ -217,7 +217,7 @@ the work item is gone or you cannot find it, write `None` and move on.
 - [ ] Labels use `tests/internal/labels` constants; operator, tier, and
       component set, plus every other axis the test is constrained on
 - [ ] New specs include `labels.StabilityCandidate` unless they need a
-      non-default workflow (upgrade / interop / disconnected-only / …); never leave
+      non-default workflow (upgrade / disconnected-only / …); never leave
       a new default-lane spec without it
 - [ ] No `time.Sleep`; timeouts come from `<op>params`/`medik8sparams`
 - [ ] Preconditions clean stale state and wait for removal
