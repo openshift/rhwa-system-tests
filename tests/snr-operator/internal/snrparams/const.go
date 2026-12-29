@@ -119,6 +119,26 @@ const (
 	// single reading at the end of the window could miss a late reboot.
 	RebootSettleWindow = 1 * time.Minute
 
+	// --- Software reboot constants ---.
+
+	// MinWorkersForSoftwareReboot is the number of schedulable workers the
+	// software reboot spec needs: the node it reboots, and one that keeps the
+	// active controller and the evicted pods running.
+	MinWorkersForSoftwareReboot = 2
+
+	// NonWatchdogDevicePath is a watchdogFilePath that exists but is not a
+	// watchdog. The agent then cannot arm one and does not load softdog either,
+	// as it does for a path that is missing, so software reboot is all it has.
+	NonWatchdogDevicePath = "/dev/null"
+
+	// RebootCapableAnnotation is the node annotation in which the agent records
+	// whether it can reboot the node.
+	RebootCapableAnnotation = "is-reboot-capable.self-node-remediation.medik8s.io"
+
+	// WatchdogTimeoutAnnotation is the node annotation in which the agent
+	// records the timeout in seconds of the watchdog it armed, "0" for none.
+	WatchdogTimeoutAnnotation = "self-node-remediation.medik8s.io/watchdog-timeout"
+
 	// SNRReasonConfigNotFound is the status condition reason when SNRC is missing.
 	SNRReasonConfigNotFound = "ConfigurationNotFound"
 
