@@ -415,7 +415,8 @@ func (fault *BlockNetworkFault) probeTransports(
     if [ "$expected" = false ] && ! test -e "/proc/$pid/ns/net"; then
         actual=missing-namespace
     else
-        nsenter --target "$pid" --net -- timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' bash "$address" "$port" >/dev/null 2>&1
+        nsenter --target "$pid" --net -- timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' \
+            bash "$address" "$port" >/dev/null 2>&1
         status=$?
         case "$status" in
             0) actual=true ;;
