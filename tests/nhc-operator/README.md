@@ -608,3 +608,25 @@ Full test case: [docs/TESTCASES/rhwa-1973.md](../../docs/TESTCASES/rhwa-1973.md)
   then deleted after manual confirmation. Annotation removed by NHC, NHC Enabled
   with one healthy node, worker UID and boot ID unchanged. Test resources and
   Node fields restored
+
+## Destructive Tests -- Replaced Node
+
+### 29. New Remediation CR for a Node Replaced Under the Same Name ([RHWA-2488](https://redhat.atlassian.net/browse/RHWA-2488))
+
+Deletes the Node object of one worker and reboots the worker while NHC is paused, so
+that a new Node with the same name appears next to the remediation CR of the old one.
+Proves that NHC replaces this CR instead of using it for the new Node. The remediator
+is a harmless dummy.
+
+Full test case: [docs/TESTCASES/rhwa-2488.md](../../docs/TESTCASES/rhwa-2488.md)
+
+- **Operators**: NHC with medik8s/node-healthcheck-operator#520. Skipped unless
+  `NHC_REPLACED_NODE_TEST=true`, because other builds fail
+- **Cluster**: At least 2 Ready, schedulable, dedicated workers. One of them must have
+  no taints and no additional roles, not be a spot instance, host neither the active NHC
+  controller nor the SSH bastion, and be selected by no other NHC
+- **Environment**: `oc` in `PATH`. Destructive, one worker reboots
+- **Standalone**: `NHC_REPLACED_NODE_TEST=true ginkgo -v --label-filter='operator:nhc && tier:acceptance' --focus='replaced under the same name' ./tests/nhc-operator`
+- **Pass criteria**: The remediation CR of the old Node is replaced by one with the
+  UID of the new Node, the NHC status references only the new CR for 30 seconds, and
+  the worker is Ready with its original labels after cleanup
