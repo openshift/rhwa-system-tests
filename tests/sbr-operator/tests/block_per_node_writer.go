@@ -239,10 +239,19 @@ func (writer *bpnWriterProgress) record(writes uint64, now time.Time) error {
 
 		return fmt.Errorf("the writer requires an increase after its new baseline")
 	}
-	if now.Sub(writer.lastSample) > sbrparams.BPNIOTimeout+sbrparams.BPNEvaluationInterval {
+	// A gap reports once and the sample baseline moves to the current read, so
+	// later observations measure from this point. A late count above the saved
+	// baseline becomes the recovery baseline but never fresh progress. A lower
+	// late count keeps the saved baseline, so the decrease check still applies.
+	gap := now.Sub(writer.lastSample)
+	writer.lastSample = now
+	if gap > sbrparams.BPNIOTimeout+sbrparams.BPNEvaluationInterval {
+		if writes > writer.writes {
+			writer.writes = writes
+		}
+
 		return fmt.Errorf("the writer observation has a gap longer than the I/O observation bound")
 	}
-	writer.lastSample = now
 	if writes < writer.writes {
 		return fmt.Errorf("the writer completed write count decreased")
 	}

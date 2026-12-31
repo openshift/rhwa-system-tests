@@ -50,3 +50,10 @@ const (
 	BPNInterruptedRecoveryPeriod = 180 * time.Second
 	BPNInterruptedRecoveryPart   = 110 * time.Second
 )
+
+// BPNCleanupHealthChange budgets the cleanup wait for storage health to return
+// False on every Node. A rebooted Node recovers slowly: its kubelet restarts
+// late, and the agent container cannot start before the CSI driver registers,
+// because the driver must map the agent block volume. This exceeds the
+// case-level BPNHealthChange observation window.
+const BPNCleanupHealthChange = 15 * time.Minute

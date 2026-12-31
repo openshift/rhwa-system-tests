@@ -536,67 +536,132 @@ func (test *bpnFixture) cleanup() {
 	GinkgoHelper()
 	test.cleaning = true
 	var failures []string
-	check := func(label string, operation func() error) {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				bpnRecoveryFailed = true
-				failures = append(failures, fmt.Sprintf("%s: panic: %v", label, recovered))
+	clusterUnusable := false
+	newCheck := func(blocking bool) func(string, func() error) {
+		return func(label string, operation func() error) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					clusterUnusable = true
+					failures = append(failures, fmt.Sprintf("%s: panic: %v", label, recovered))
+				}
+			}()
+			if err := operation(); err != nil {
+				clusterUnusable = clusterUnusable || blocking
+				failures = append(failures, label+": "+err.Error())
 			}
-		}()
-		if err := operation(); err != nil {
-			bpnRecoveryFailed = true
-			failures = append(failures, label+": "+err.Error())
 		}
 	}
+	// check records a failure that leaves the cluster usable for the later cases.
+	// blockingCheck records a failure that keeps the later cases from running.
+	check, blockingCheck := newCheck(false), newCheck(true)
 	completed := false
 	defer func() {
 		if !completed {
-			bpnRecoveryFailed = true
+			clusterUnusable = true
 		}
 		test.stopObserversCloseSSHAndReportEvidence(check)
 		AddReportEntry("bpn-cleanup", failures)
-		if len(failures) > 0 {
+		if clusterUnusable {
+			bpnRecoveryFailed = true
 			Fail("Cleanup failed. Stop later disruptive cases: " + strings.Join(failures, " | "))
 		}
+		if len(failures) > 0 {
+			Fail("Cleanup incomplete: " + strings.Join(failures, " | "))
+		}
 	}()
-	if !test.restoreCleanupFaults(check) {
+	if !test.restoreCleanupFaults(blockingCheck) {
 		completed = true
 
 		return
 	}
+	storageRestored := true
 	if test.prepared {
-		check("restore storage health", test.waitForHealthyStorageOnAllNodes)
-		check("Nodes Ready", func() error {
-			return bpnCleanupPoll(sbrparams.BPNNodeReady, test.checkAllNodesReadyAndBootIDsMatch)
-		})
+		storageRestored = test.waitCleanupStorageHealth(check, blockingCheck)
 	}
-	fixturesCanBeRemoved := test.releaseCleanupRequests(check)
+	fixturesCanBeRemoved := test.releaseCleanupRequests(check, storageRestored)
+	if !fixturesCanBeRemoved {
+		clusterUnusable = true
+	}
 	if test.adminAdded {
-		check("remove administrator fixtures", func() error { return test.setAdministratorCordonAndTaints(false) })
+		blockingCheck("remove administrator fixtures", func() error { return test.setAdministratorCordonAndTaints(false) })
 	}
+	workersRecovered := false
 	if test.prepared && fixturesCanBeRemoved {
-		workersRecovered := false
-		test.resetWriterProgress()
-		check("complete worker recovery before removing SBR fixtures", func() error {
-			err := bpnCleanupPoll(sbrparams.BPNAgentReady, func(ctx context.Context) error {
-				return test.checkWorkerRecovery(ctx, corev1.ConditionFalse)
-			})
-			workersRecovered = err == nil
-
-			return err
-		})
-		if test.bootUnit != "" {
-			fixturesCanBeRemoved = workersRecovered
-		}
+		workersRecovered = test.completeCleanupWorkerRecovery(blockingCheck)
+		fixturesCanBeRemoved = workersRecovered && test.nhcReadyForRemoval(blockingCheck)
 	}
 	check("remove test workload", test.removeWorkloadFinalizerAndWaitForPodDeletion)
 	if fixturesCanBeRemoved {
-		test.removeCleanupFixtures(check)
+		test.removeCleanupFixtures(blockingCheck)
 	}
-	if test.prepared && len(failures) == 0 {
-		check("final restored observation", test.finalRestoredObservation)
+	if test.prepared && workersRecovered && !clusterUnusable {
+		blockingCheck("final restored observation", test.finalRestoredObservation)
 	}
 	completed = true
+}
+
+// waitCleanupStorageHealth waits for storage health and Node readiness. It
+// returns whether storage health returned False within the cleanup budget.
+func (test *bpnFixture) waitCleanupStorageHealth(check, blockingCheck func(string, func() error)) bool {
+	storageRestored := false
+	check("restore storage health", func() error {
+		err := test.waitForHealthyStorageOnAllNodes()
+		storageRestored = err == nil
+
+		return err
+	})
+	blockingCheck("Nodes Ready", func() error {
+		return bpnCleanupPoll(sbrparams.BPNNodeReady, test.checkAllNodesReadyAndBootIDsMatch)
+	})
+
+	return storageRestored
+}
+
+// completeCleanupWorkerRecovery completes the worker recovery. It returns whether
+// the workers recovered.
+func (test *bpnFixture) completeCleanupWorkerRecovery(check func(string, func() error)) bool {
+	workersRecovered := false
+	test.resetWriterProgress()
+	check("complete worker recovery before removing SBR fixtures", func() error {
+		err := bpnCleanupPoll(sbrparams.BPNAgentReady, func(ctx context.Context) error {
+			return test.checkWorkerRecovery(ctx, corev1.ConditionFalse)
+		})
+		workersRecovered = err == nil
+
+		return err
+	})
+
+	return workersRecovered
+}
+
+// nhcReadyForRemoval prepares the NHC for the fixture removal and reports whether
+// the fixture removal can proceed. A paused NHC must resume first. Every NHC must
+// clear the remediation it recorded: the NHC controller removes the request and
+// clears its status record on a later reconcile, and the NHC admission webhook
+// rejects deletion while that record exists.
+func (test *bpnFixture) nhcReadyForRemoval(check func(string, func() error)) bool {
+	if test.nhc == nil || test.nhc.GetUID() == "" {
+		return true
+	}
+	ready := false
+	if test.nhcPaused() {
+		check("resume NHC and clear its recorded remediation", func() error {
+			err := test.resumeCleanupNHC()
+			ready = err == nil
+
+			return err
+		})
+
+		return ready
+	}
+	check("wait for NHC to clear its recorded remediation", func() error {
+		err := test.waitNHCRecordCleared()
+		ready = err == nil
+
+		return err
+	})
+
+	return ready
 }
 
 func (test *bpnFixture) reportDaemonSetCreationEvents() {
@@ -627,16 +692,29 @@ func (test *bpnFixture) reportDaemonSetCreationEvents() {
 	}
 }
 
-func (test *bpnFixture) releaseCleanupRequests(check func(string, func() error)) bool {
+func (test *bpnFixture) releaseCleanupRequests(check func(string, func() error), storageRestored bool) bool {
 	requestsReleased := true
 	for _, request := range test.requests {
 		released := false
-		check("normal CR deletion", func() error {
-			err := test.removeCleanupRequest(request)
-			released = err == nil
+		if storageRestored || !test.nhcOwnsActiveRequest(request) {
+			check("normal CR deletion", func() error {
+				err := test.removeCleanupRequest(request)
+				released = err == nil
 
-			return err
-		})
+				return err
+			})
+		}
+		if !released && test.nhcOwnsActiveRequest(request) {
+			GinkgoWriter.Printf(
+				"Node %s: NHC did not delete its request %s within the cleanup budget. Pause NHC and delete the CR directly.\n",
+				request.GetName(), request.GetUID())
+			check("forced CR deletion", func() error {
+				err := test.forceRemoveCleanupRequest(request)
+				released = err == nil
+
+				return err
+			})
+		}
 		requestsReleased = requestsReleased && released
 	}
 	if test.prepared {
@@ -651,6 +729,131 @@ func (test *bpnFixture) releaseCleanupRequests(check func(string, func() error))
 	}
 
 	return requestsReleased
+}
+
+// nhcOwnsActiveRequest reports whether the unpaused NHC owns the request and
+// deletes it after its healthy delay.
+func (test *bpnFixture) nhcOwnsActiveRequest(request *unstructured.Unstructured) bool {
+	if test.nhc == nil || !test.nhcRequests[request.GetUID()] {
+		return false
+	}
+	pauseRequests, _, err := unstructured.NestedStringSlice(test.nhc.Object, "spec", "pauseRequests")
+
+	return err == nil && len(pauseRequests) == 0
+}
+
+// forceRemoveCleanupRequest releases a request that NHC cannot delete while its
+// Node recovers slowly. Pausing the NHC stops request recreation, so the direct
+// deletion releases the SBR restrictions.
+func (test *bpnFixture) forceRemoveCleanupRequest(request *unstructured.Unstructured) error {
+	var pauseErr error
+	if test.nhc != nil && test.nhc.GetUID() != "" {
+		pauseErr = bpnCleanupPoll(sbrparams.BPNRelease, func(ctx context.Context) error {
+			err := test.reconcileNHCPause(ctx, true)
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+
+			return err
+		})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sbrparams.BPNRelease)
+	defer cancel()
+	err := test.deleteSBRAndWaitForBaselineRestrictionsWithin(ctx, request)
+	if err != nil {
+		return errors.Join(pauseErr, err)
+	}
+
+	return nil
+}
+
+// nhcPaused reports whether the NHC carries a pause request. A paused NHC does
+// not clear the remediation it recorded, so the cleanup must resume it before it
+// removes the NHC.
+func (test *bpnFixture) nhcPaused() bool {
+	if test.nhc == nil || test.nhc.GetUID() == "" {
+		return false
+	}
+	pauseRequests, _, err := unstructured.NestedStringSlice(test.nhc.Object, "spec", "pauseRequests")
+
+	return err == nil && len(pauseRequests) > 0
+}
+
+// resumeCleanupNHC lets a paused NHC reconcile again and waits for its recorded
+// remediation to clear. A paused NHC does not clear the remediation it recorded
+// in its status, and the NHC admission webhook rejects deletion while that record
+// exists.
+func (test *bpnFixture) resumeCleanupNHC() error {
+	resumeErr := bpnCleanupPoll(sbrparams.BPNRelease, func(ctx context.Context) error {
+		err := test.reconcileNHCPause(ctx, false)
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+
+		return err
+	})
+	if resumeErr != nil {
+		return fmt.Errorf("resume NHC %s: %w", test.nhc.GetName(), resumeErr)
+	}
+
+	return test.waitNHCRecordCleared()
+}
+
+// waitNHCRecordCleared polls the NHC until its status records no remediation. The
+// NHC controller removes the request and clears the record on a later reconcile,
+// so the record can outlive the request for one reconcile interval. The NHC
+// admission webhook rejects deletion inside that interval.
+func (test *bpnFixture) waitNHCRecordCleared() error {
+	clearErr := bpnCleanupPoll(sbrparams.BPNRelease, func(ctx context.Context) error {
+		return bpnCleanupAPI(ctx, func(call context.Context) error {
+			current, err := APIClient.Resource(schema.GroupVersionResource{
+				Group: sbrparams.NHCAPIGroup, Version: sbrparams.NHCAPIVersion, Resource: "nodehealthchecks",
+			}).Get(call, test.nhc.GetName(), metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if current.GetUID() != test.nhc.GetUID() {
+				return bpnPermanentError{fmt.Errorf("NHC %s UID changed from %s to %s",
+					current.GetName(), test.nhc.GetUID(), current.GetUID())}
+			}
+			test.nhc = current
+			if bpnNHCRecordsRemediation(current) {
+				return fmt.Errorf("NHC %s still records a remediation for its unhealthy Nodes", current.GetName())
+			}
+
+			return nil
+		})
+	})
+	if clearErr != nil {
+		return fmt.Errorf("NHC %s must clear its recorded remediation: %w", test.nhc.GetName(), clearErr)
+	}
+
+	return nil
+}
+
+// bpnNHCRecordsRemediation reports whether the NHC status lists a remediation for
+// an unhealthy Node. The NHC admission webhook rejects deletion while such a
+// record exists.
+func bpnNHCRecordsRemediation(nhc *unstructured.Unstructured) bool {
+	nodes, _, err := unstructured.NestedSlice(nhc.Object, "status", "unhealthyNodes")
+	if err != nil {
+		return true
+	}
+	for _, entry := range nodes {
+		node, isMap := entry.(map[string]interface{})
+		if !isMap {
+			return true
+		}
+		remediations, _, remErr := unstructured.NestedSlice(node, "remediations")
+		if remErr != nil || len(remediations) > 0 {
+			return true
+		}
+	}
+
+	return false
 }
 
 func (test *bpnFixture) restoreCleanupFaults(check func(string, func() error)) bool {
@@ -713,9 +916,7 @@ func (test *bpnFixture) removeCleanupFixtures(check func(string, func() error)) 
 	}
 	removed := false
 	check("delete fixtures and configuration-owned operands", func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), sbrparams.BPNAgentReady)
-		defer cancel()
-		err := test.deleteFixtures(ctx, owners)
+		err := test.deleteFixtures(owners)
 		removed = err == nil
 
 		return err
@@ -809,7 +1010,7 @@ func (settings *bpnHostSettings) restore() error {
 }
 
 func (test *bpnFixture) waitForHealthyStorageOnAllNodes() error {
-	return bpnCleanupPoll(sbrparams.BPNHealthChange, func(ctx context.Context) error {
+	return bpnCleanupPoll(sbrparams.BPNCleanupHealthChange, func(ctx context.Context) error {
 		for index := range test.nodes {
 			node, err := test.getNodeForCleanup(ctx, index)
 			if err != nil {
@@ -898,36 +1099,59 @@ func (test *bpnFixture) removeWorkloadFinalizerAndWaitForPodDeletion() error {
 	})
 }
 
-func (test *bpnFixture) deleteFixtures(ctx context.Context, owners map[types.UID]bool) error {
-	objects := []*unstructured.Unstructured{test.nhc, test.template, test.config}
-	finished := make(map[types.UID]bool)
-	var permanent []error
-	err := bpnCleanupPollWithin(ctx, func(call context.Context) error {
-		var pending []error
-		for _, object := range objects {
-			if object == nil || object.GetUID() == "" || finished[object.GetUID()] {
-				continue
-			}
-			deleteErr := test.deleteFixture(call, object)
-			if deleteErr == nil || bpnIsPermanent(deleteErr) {
-				finished[object.GetUID()] = true
-				if deleteErr != nil {
-					permanent = append(permanent, deleteErr)
-				}
-			} else {
-				pending = append(pending, deleteErr)
+// bpnFixtureDeletion is one fixture deletion in the cleanup sequence.
+type bpnFixtureDeletion struct {
+	object *unstructured.Unstructured
+	budget time.Duration
+	// remainingDependOnIt marks the NHC. Its deletion must succeed before the
+	// remaining deletions run, because a remaining NHC needs its template to
+	// reconcile and to clear the remediation that blocks its deletion.
+	remainingDependOnIt bool
+}
+
+// fixtureDeletions returns the fixture deletions in their required sequence. The
+// NHC goes first, then the remediation template, then the SBR configuration.
+func (test *bpnFixture) fixtureDeletions() []bpnFixtureDeletion {
+	return []bpnFixtureDeletion{
+		{object: test.nhc, budget: sbrparams.BPNRelease, remainingDependOnIt: true},
+		{object: test.template, budget: sbrparams.BPNRelease},
+		{object: test.config, budget: sbrparams.BPNAgentReady},
+	}
+}
+
+// deleteFixtures deletes the NHC, its template, and the SBR configuration in
+// sequence, and then waits for the configuration-owned operands. Each deletion
+// keeps its own deadline, so one rejection does not consume the budget of the
+// others. A denied NHC deletion is retried within its budget, because the record
+// that the denial names can clear while the poll runs. The sequence stops when
+// the NHC deletion fails: a remaining NHC needs its template, so the template and
+// the configuration stay in place.
+func (test *bpnFixture) deleteFixtures(owners map[types.UID]bool) error {
+	var failures []error
+	for _, deletion := range test.fixtureDeletions() {
+		if deletion.object == nil || deletion.object.GetUID() == "" {
+			continue
+		}
+		err := bpnCleanupPoll(deletion.budget, func(ctx context.Context) error {
+			return test.deleteFixture(ctx, deletion.object)
+		})
+		if err != nil {
+			failures = append(failures, err)
+			if deletion.remainingDependOnIt {
+				return errors.Join(failures...)
 			}
 		}
-		if len(owners) > 0 {
-			if err := test.checkNoOwnedSBRConfigOperands(call, owners); err != nil {
-				pending = append(pending, err)
-			}
+	}
+	if len(owners) > 0 {
+		err := bpnCleanupPoll(sbrparams.BPNAgentReady, func(ctx context.Context) error {
+			return test.checkNoOwnedSBRConfigOperands(ctx, owners)
+		})
+		if err != nil {
+			failures = append(failures, err)
 		}
+	}
 
-		return errors.Join(pending...)
-	})
-
-	return errors.Join(append(permanent, err)...)
+	return errors.Join(failures...)
 }
 
 func (test *bpnFixture) deleteFixture(ctx context.Context, object *unstructured.Unstructured) error {

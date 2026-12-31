@@ -17,11 +17,13 @@ import (
 
 type blockTestHost struct {
 	commands []string
+	timeouts []time.Duration
 	run      func(string) (string, error)
 }
 
-func (host *blockTestHost) Run(_ context.Context, _ time.Duration, command string) (string, error) {
+func (host *blockTestHost) Run(_ context.Context, timeout time.Duration, command string) (string, error) {
 	host.commands = append(host.commands, command)
+	host.timeouts = append(host.timeouts, timeout)
 	if host.run != nil {
 		return host.run(command)
 	}
@@ -129,7 +131,13 @@ func TestBlockFaultBootUnitOrdering(t *testing.T) {
 		{name: "missing-boot-unit", unit: bootUnit, ordering: defaultOrdering + " extra-" + bootUnit, wantError: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			host := &blockTestHost{}
+			host := &blockTestHost{run: func(command string) (string, error) {
+				if strings.Contains(command, "/dev/tcp/") {
+					return "1 192.0.2.1 6443 true true\n1 2001:db8::1 6443 true true\n", nil
+				}
+
+				return "", nil
+			}}
 			fault, err := NewBlockNetworkFault(host, blockTestNetwork(), BlockAPILoss, "boot-order", true)
 			if err != nil {
 				t.Fatal(err)
@@ -171,6 +179,94 @@ systemctl() { if [ "$1" = show ]; then printf '%s\n' "$ordering"; fi; }
 				t.Fatalf("fault service must declare %q", wantBefore)
 			}
 		})
+	}
+}
+
+func TestBlockTransportProbeBatch(t *testing.T) {
+	const prelude = `
+sudo() { shift 2; eval "$1"; }
+test() { [ "$2" = /proc/1/ns/net ]; }
+nsenter() {
+    shift 9
+    case "$2" in
+        192.0.2.1) return 0 ;;
+        2001:db8::1) return 124 ;;
+        *) return 127 ;;
+    esac
+}
+`
+	api := blockTestNetwork().API
+	for _, scenario := range []struct {
+		name       string
+		failingPID int
+		available  bool
+		want       string
+	}{
+		{name: "all probes pass", failingPID: 1},
+		{
+			name: "one probe fails", failingPID: 1, available: true,
+			want: "transport to 2001:db8::1:6443 in network namespace 1 must have available=true: actual=false",
+		},
+		{
+			name: "missing namespace", failingPID: 42,
+			want: "transport to 2001:db8::1:6443 in network namespace 42 must have available=false: actual=missing-namespace",
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			host := &blockTestHost{run: func(command string) (string, error) {
+				output, err := exec.CommandContext(t.Context(), "sh", "-c", prelude+command).CombinedOutput()
+
+				return string(output), err
+			}}
+			fault := &BlockNetworkFault{host: host}
+			probes := []blockTransportProbe{
+				{pid: 1, endpoint: api[0], available: true},
+				{pid: scenario.failingPID, endpoint: api[1], available: scenario.available},
+			}
+			passed, err := fault.probeTransports(t.Context(), probes)
+			if scenario.want == "" {
+				if err != nil || len(passed) != 2 {
+					t.Fatalf("all probes must pass, got %v, %v", passed, err)
+				}
+			} else if err == nil || err.Error() != scenario.want || len(passed) != 1 || passed[0] != probes[0] {
+				t.Fatalf("only the first probe must pass, got %v, %v", passed, err)
+			}
+
+			if len(host.commands) != 1 || host.timeouts[0] != blockProbeBatchCall {
+				t.Fatalf("the batch must use one host call with timeout %s, got %v", blockProbeBatchCall, host.timeouts)
+			}
+
+			command := host.commands[0]
+			if strings.Count(command, " &\n") != len(probes) || !strings.Contains(command, "\nwait\n") ||
+				!strings.Contains(command, `nsenter --target "$pid" --net -- timeout 3 bash -c`) ||
+				!strings.Contains(command, `exec 3<>"/dev/tcp/$1/$2"`) {
+				t.Fatalf("each TCP probe must run in the background before the script waits: %q", command)
+			}
+		})
+	}
+}
+
+func TestBlockProbeAPIReportsEveryFailingPair(t *testing.T) {
+	host := &blockTestHost{run: func(string) (string, error) {
+		return "42 2001:db8::1 6443 true false\n42 192.0.2.1 6443 true true\n" +
+			"1 2001:db8::1 6443 true true\n1 192.0.2.1 6443 true exit-127\n", nil
+	}}
+	network := blockTestNetwork()
+	network.NamespacePIDs = []int{42}
+	fault, err := NewBlockNetworkFault(host, network, BlockStorageLoss, "probe-api", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = fault.ProbeAPI(t.Context())
+	want := "transport to 192.0.2.1:6443 in network namespace 1 must have available=true: actual=exit-127\n" +
+		"transport to 2001:db8::1:6443 in network namespace 42 must have available=true: actual=false"
+	if err == nil || err.Error() != want {
+		t.Fatalf("the batch must report both failed pairs in probe order, got %v", err)
+	}
+
+	if len(host.commands) != 1 || strings.Count(host.commands[0], " &\n") != 4 {
+		t.Fatalf("one host call must probe both endpoints from both namespaces, got %v", host.commands)
 	}
 }
 
