@@ -209,6 +209,11 @@ var _ = Describe(
 		})
 
 		AfterAll(func() {
+			if injectorPod != nil {
+				By("AfterAll: pre-clearing CephFS iptables REJECT rules")
+				removeCephFSRejectOutput(injectorPod)
+			}
+
 			if transientSBRC != nil {
 				By(fmt.Sprintf("Removing StorageBasedRemediationConfig %q",
 					sbrparams.SBRCTransientTestName))
