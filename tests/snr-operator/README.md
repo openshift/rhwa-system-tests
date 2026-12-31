@@ -424,3 +424,26 @@ Full specification: [`../../docs/TESTCASES/rhwa-1927.md`](../../docs/TESTCASES/r
   control plane node is isolated and hard-reboots itself
 - **Standalone**: `ginkgo --label-filter="snr" --focus="isolated from its SNR peers" ./tests/snr-operator/...` (requires `nsenter`+`iptables` in the injector image; `ubi9/ubi` is the default and ships both — `pgrep` is no longer needed)
 - **Pass criteria**: Victim stays Ready for 45s after the block (proving `/readyz` still passes); boot ID changes within `CPIsolationRebootSLA` (default 12m, override with `SNR_CP_ISOLATION_REBOOT_SLA`; RHWA-1384 targets ~2m detection, the rest is platform reboot time) while creation timestamp is unchanged; no `SelfNodeRemediation` CR is created; peer control-plane nodes keep their boot IDs; node returns Ready and the DaemonSet recovers. The agent isolation-sequence log (peer consultation, detection, reboot trigger) is asserted best-effort — captured when the reboot does not replace the agent container first, otherwise recorded for triage
+
+### 22. Verify customDsUpdateStrategy Propagates to the Agent DaemonSet and Invalid Values Are Rejected ([RHWA-2487](https://redhat.atlassian.net/browse/RHWA-2487))
+
+Validates `SelfNodeRemediationConfig.spec.customDsUpdateStrategy`, the field
+added by [self-node-remediation#388](https://github.com/medik8s/self-node-remediation/pull/388)
+so a cluster admin can set the agent DaemonSet update strategy (a percentage
+`maxUnavailable` so a handful of unavailable nodes cannot freeze a rollout, or
+`OnDelete` for manually paced delivery). One spec patches the default SNRC and
+verifies the DaemonSet carries RollingUpdate `10%`, then OnDelete, then the
+API-server default again after unset, with the agent pods never restarting. A
+second spec proves the admission webhook rejects every invalid shape (unknown
+type, `rollingUpdate` with OnDelete, non-zero `maxSurge`, non-positive or
+over-100% `maxUnavailable`) and that no rejected value is persisted. Both
+specs skip on an SNR build whose CRD predates the field. Full specification:
+[docs/TESTCASES/rhwa-2487.md](../../docs/TESTCASES/rhwa-2487.md).
+
+- **Operators**: SNR carrying self-node-remediation#388 (first release after v0.13)
+- **Cluster**: Any topology
+- **Environment**: Connected or disconnected; no NHC, SSH or storage needed
+- **Watching it**: `watch -n 5 -d tools/watch/snr-watch.sh` shows the SNRC, the agent DaemonSet and the agent pods -- see [tools/watch](../../tools/watch/README.md)
+- **Standalone**: `ginkgo --label-filter="operator:snr && stability:candidate" --focus="customDsUpdateStrategy" ./tests/snr-operator/...`
+- **Pass criteria**: Agent DS `updateStrategy` tracks the SNRC through RollingUpdate `10%`, OnDelete, and back to RollingUpdate `1` on unset within 300 s each; all eight invalid patches rejected at admission with the documented message; stored SNRC unmodified by the rejections; original `customDsUpdateStrategy` restored by cleanup and agent pods Running
+- **Skips when**: the SNRC CRD storage version has no `customDsUpdateStrategy` field (SNR build predates #388)

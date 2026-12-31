@@ -313,6 +313,7 @@ const (
 	// NetworkPolicyStabilityWindow is how long the NetworkPolicy's resolved
 	// ipBlock egress rule must remain unchanged after the rapid changes settle.
 	NetworkPolicyStabilityWindow = 30 * time.Second
+
 	// --- Control plane isolation (RHWA-1927) constants ---.
 
 	// DefaultPeerHostPort is the SNR agent peer health port assumed when the
@@ -400,6 +401,43 @@ const (
 	// Its absence before the partition is what proves the test exercises the
 	// isolation gate rather than the pre-existing API-error branch.
 	APICheckFailureMessage = "failed to check api server"
+
+	// --- customDsUpdateStrategy (medik8s/self-node-remediation#388) constants ---.
+
+	// CustomDsUpdateStrategyField is the SelfNodeRemediationConfig spec field
+	// the SNRC controller copies into the agent DaemonSet's updateStrategy.
+	CustomDsUpdateStrategyField = "customDsUpdateStrategy"
+
+	// CustomDsTestMaxUnavailable is the percentage maxUnavailable the positive
+	// spec configures. A percentage, because that is the shape that motivated
+	// the feature: an absolute 1 lets a single stuck pod freeze a rollout.
+	CustomDsTestMaxUnavailable = "10%"
+
+	// CustomDsDefaultMaxUnavailable is the API-server default maxUnavailable
+	// the agent DaemonSet must return to once customDsUpdateStrategy is unset.
+	CustomDsDefaultMaxUnavailable = 1
+
+	// CustomDsInvalidTypeErrMsg is the webhook error substring for a strategy
+	// type that is neither RollingUpdate nor OnDelete.
+	CustomDsInvalidTypeErrMsg = "invalid type for customDsUpdateStrategy"
+
+	// CustomDsOnDeleteRollingUpdateErrMsg is the webhook error substring for a
+	// rollingUpdate block combined with the OnDelete type.
+	CustomDsOnDeleteRollingUpdateErrMsg = "rollingUpdate must be empty when type is OnDelete"
+
+	// CustomDsMaxSurgeErrMsg is the webhook error substring for a non-zero
+	// maxSurge. The agents bind a host port and own /dev/watchdog, so two
+	// agents must never run on the same node.
+	CustomDsMaxSurgeErrMsg = "invalid maxSurge for customDsUpdateStrategy: must be 0"
+
+	// CustomDsMaxUnavailableNonPositiveErrMsg is the webhook error substring
+	// for a maxUnavailable that scales to zero or below.
+	CustomDsMaxUnavailableNonPositiveErrMsg = "invalid maxUnavailable for customDsUpdateStrategy: " +
+		"must be greater than 0"
+
+	// CustomDsMaxUnavailablePercentErrMsg is the webhook error substring for a
+	// maxUnavailable percentage above 100.
+	CustomDsMaxUnavailablePercentErrMsg = "a percentage must not exceed 100%"
 )
 
 // DefaultCPIsolationRebootSLA is the default end-to-end budget from blocking the
