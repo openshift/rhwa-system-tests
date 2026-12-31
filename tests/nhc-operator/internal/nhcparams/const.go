@@ -117,6 +117,9 @@ const (
 	// NHCPhaseRemediating is the NHC status phase during active remediation.
 	NHCPhaseRemediating = "Remediating"
 
+	// NHCPhasePaused is the NHC status phase while spec.pauseRequests is set.
+	NHCPhasePaused = "Paused"
+
 	// NegativeAssertionHoldDuration is how long Consistently polls to verify
 	// a negative assertion holds (e.g. "SNR CR should NOT be created").
 	NegativeAssertionHoldDuration = 30 * time.Second
@@ -315,4 +318,22 @@ const (
 	EscalationSNRStepTimeout = "180s"
 	// EscalationWaitTimeout is the maximum wait for escalation to occur in E2E tests.
 	EscalationWaitTimeout = 5 * time.Minute
+
+	// Replaced Node test constants (RHWA-2488).
+
+	// NHCReplacedNodeTestName is the NHC CR name for the replaced Node test.
+	NHCReplacedNodeTestName = "nhc-test-replaced-node"
+
+	// ReplacedNodeEnvVar enables the replaced Node test when set to "true".
+	ReplacedNodeEnvVar = "NHC_REPLACED_NODE_TEST"
+
+	// MinWorkersForReplacedNode leaves one worker running while the other one reboots.
+	MinWorkersForReplacedNode = 2
+
+	// OCDebugRebootTimeout bounds the "oc debug" command that schedules the reboot.
+	OCDebugRebootTimeout = 5 * time.Minute
+
+	// ReplacedNodeRebootDelay is the systemd time span between scheduling the reboot
+	// and the reboot itself. The Node object is deleted within this time.
+	ReplacedNodeRebootDelay = "60s"
 )
