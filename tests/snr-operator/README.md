@@ -434,10 +434,11 @@ Covers the reboot SNR triggers itself, by writing `b` to `/proc/sysrq-trigger`
 from the agent (self-node-remediation PR #385). On RHCOS the agent normally
 reboots through the host's `systemctl`, which it runs with `nsenter`, so a plain
 remediation never gets that far. This spec takes the watchdog away with
-`watchdogFilePath: /dev/null` and bind mounts `/dev/null` over `nsenter`, and
-over `systemctl` and `reboot` if the image has them, inside the agent container
-on one worker. The write is then the only way left to reboot the node. Nothing
-is changed on the host, and the mounts disappear with the container.
+`watchdogFilePath: /dev/null` and bind mounts `/dev/null` over `systemctl`,
+`reboot` and `/proc/sysrq-trigger` on the host of one worker. The agent's own
+write is then the only way left to reboot the node, also for an agent that was
+restarted or replaced. The reboot clears the mounts; cleanup removes them if the
+node did not reboot.
 Test case: [docs/TESTCASES/rhwa-2494.md](../../docs/TESTCASES/rhwa-2494.md).
 
 - **Operators**: SNR with self-node-remediation PR #385; the spec fails on a build without it
@@ -447,4 +448,4 @@ Test case: [docs/TESTCASES/rhwa-2494.md](../../docs/TESTCASES/rhwa-2494.md).
 - **Watching it**: `watch -n 5 -d tools/watch/snr-watch.sh` -- see [tools/watch](../../tools/watch/README.md)
 - **Standalone**: `ginkgo --label-filter="operator:snr && tier:resiliency" --focus="no reboot command is usable" ./tests/snr-operator/...`
 - **Pass criteria**: The node under test reboots (new boot ID, same UID), the `SelfNodeRemediation` reaches `Succeeded=True`, the node is Ready without remediation taints, and the original SNRC settings are restored
-- **Skips when**: there are too few workers, the agent container has no `mount`, or another watchdog on the node could reset it
+- **Skips when**: there are too few workers, the agent image ships its own `systemctl` or `reboot`, or another watchdog on the node could reset it

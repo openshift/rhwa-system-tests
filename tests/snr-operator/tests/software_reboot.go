@@ -27,32 +27,44 @@ import (
 )
 
 const (
-	// blockRebootCommandsScript makes every command the agent can reboot its
-	// node with unusable, by bind mounting /dev/null over it. The mounts live in
-	// the mount namespace of the agent container: the host keeps its own
-	// commands, and the mounts are gone as soon as the container is.
-	//
-	// nsenter is the one that matters. The agent image ships no systemctl or
-	// reboot, so the agent borrows them, and the shell of its last fallback,
-	// from the host through nsenter. The other two are covered in case a build
-	// does ship them.
-	blockRebootCommandsScript = `set -eu
-IFS=:
+	// listRebootCommandsScript prints every reboot command in the PATH that can
+	// be executed. The agent image must have none: the agent borrows them, and
+	// the shell of its last fallback, from the host through nsenter.
+	listRebootCommandsScript = `IFS=:
 for dir in $PATH; do
-  for tool in nsenter systemctl reboot; do
-    if [ -x "$dir/$tool" ]; then mount -n --bind /dev/null "$dir/$tool"; fi
+  for tool in systemctl reboot; do
+    [ ! -x "$dir/$tool" ] || echo "$dir/$tool"
   done
 done`
 
-	// verifyRebootCommandsBlockedScript fails while any of those commands can
-	// still be executed.
-	verifyRebootCommandsBlockedScript = `set -eu
+	// listHostRebootMethodsScript adds the sysrq trigger of the host, which that
+	// last fallback writes to. It is a character device while it is blocked.
+	listHostRebootMethodsScript = listRebootCommandsScript + `
+[ -c /proc/sysrq-trigger ] || echo /proc/sysrq-trigger`
+
+	// blockHostRebootScript bind mounts /dev/null over all of them on the host.
+	// The mounts are on the host, not in the agent container, so that they also
+	// hold for a restarted or replaced agent. The agent's own write is not
+	// affected, because its container has its own /proc. A reboot clears them.
+	blockHostRebootScript = `set -eu
 IFS=:
 for dir in $PATH; do
-  for tool in nsenter systemctl reboot; do
-    if [ -x "$dir/$tool" ]; then echo "$dir/$tool is still executable"; exit 1; fi
+  for tool in systemctl reboot; do
+    if [ -x "$dir/$tool" ]; then mount --bind /dev/null "$dir/$tool"; fi
   done
-done`
+done
+mount --bind /dev/null /proc/sysrq-trigger`
+
+	// unblockHostRebootScript removes those mounts. It does nothing when there
+	// are none, as after a reboot.
+	unblockHostRebootScript = `set -eu
+IFS=:
+for dir in $PATH; do
+  for tool in systemctl reboot; do
+    while [ -c "$dir/$tool" ]; do umount "$dir/$tool"; done
+  done
+done
+while [ -c /proc/sysrq-trigger ]; do umount /proc/sysrq-trigger; done`
 
 	// listWatchdogStatesScript prints "name=state" for every watchdog of the node.
 	listWatchdogStatesScript = `for dir in /sys/class/watchdog/watchdog*; do
@@ -105,13 +117,17 @@ var _ = Describe("SNR Software Reboot",
 			Expect(err).ToNot(HaveOccurred(), "Failed to select a worker node SNR may reboot")
 			GinkgoWriter.Printf("Node under test: %s\n", targetNode.Name)
 
-			By("Verifying the agent container can bind mount over its own commands")
+			By("Verifying the agent image has no reboot command of its own")
 
-			// Probed before the config is patched: finding this out later would
+			// Checked before the config is patched: finding this out later would
 			// roll every agent in the cluster for a run that then skips.
-			if output, execErr := runInAgent(targetNode.Name, "command -v mount"); execErr != nil {
-				Skip(fmt.Sprintf("the SNR agent on node %s has no usable mount command, so its reboot commands "+
-					"cannot be blocked: %v (output: %q)", targetNode.Name, execErr, output))
+			ownCommands, err := runInAgent(targetNode.Name, "sh", "-c", listRebootCommandsScript)
+			Expect(err).ToNot(HaveOccurred(),
+				"Failed to list the reboot commands of the agent on node %q", targetNode.Name)
+
+			if ownCommands != "" {
+				Skip(fmt.Sprintf("the SNR agent image has its own reboot commands, which this spec does not block: %q",
+					ownCommands))
 			}
 
 			By("Deleting any stale SelfNodeRemediation for the node under test")
@@ -152,7 +168,7 @@ var _ = Describe("SNR Software Reboot",
 
 				// A watchdog reset changes the boot ID just like the reboot under
 				// test, so the spec proves nothing while one is running.
-				watchdogs, err := runInAgent(targetNode.Name, listWatchdogStatesScript)
+				watchdogs, err := runInAgent(targetNode.Name, "sh", "-c", listWatchdogStatesScript)
 				Expect(err).ToNot(HaveOccurred(), "Failed to list the watchdogs of node %q", targetNode.Name)
 
 				if running := snrutils.WatchdogsNotInactive(watchdogs); len(running) > 0 {
@@ -163,27 +179,37 @@ var _ = Describe("SNR Software Reboot",
 
 				bootID, err := helpers.GetNodeBootIDFromAPI(ctx, APIClient, targetNode.Name)
 				Expect(err).ToNot(HaveOccurred(), "Must read the boot ID of node %q", targetNode.Name)
-				agentPodName := agentPodNameOnNode(targetNode.Name)
 
 				DeferCleanup(func() {
-					By("DeferCleanup: recovering the node under test and its agent")
+					By("DeferCleanup: unblocking the reboot commands on the host of the node under test")
 
-					recoverSoftwareRebootNode(ctx, targetNode.Name, agentPodName, bootID)
+					Eventually(func() error {
+						return runOnHost(ctx, targetNode.Name, unblockHostRebootScript)
+					}, medik8sparams.DefaultTimeout, snrparams.DefaultPollInterval).Should(Succeed(),
+						"The reboot commands of node %q must be unblocked; rebooting the node does that too", targetNode.Name)
+				})
+				DeferCleanup(func() {
+					By("DeferCleanup: ending the remediation and waiting for the node under test")
+
+					recoverSoftwareRebootNode(ctx, targetNode.Name)
 				})
 
-				By("Blocking every reboot command in the agent container")
+				By("Blocking every reboot command on the host of the node under test")
 
-				output, err := runInAgent(targetNode.Name, blockRebootCommandsScript)
-				Expect(err).ToNot(HaveOccurred(),
-					"The reboot commands of the agent on node %q must be blocked (output: %q)", targetNode.Name, output)
+				Expect(runOnHost(ctx, targetNode.Name, blockHostRebootScript)).To(Succeed(),
+					"The reboot commands of node %q must be blocked", targetNode.Name)
 
-				By("Asserting no reboot command is usable in the agent container")
+				By("Asserting the agent finds no usable reboot command on the host")
 
 				// Without this the agent reboots through the host's systemctl, and
-				// the spec passes on a build that has no native reboot at all.
-				output, err = runInAgent(targetNode.Name, verifyRebootCommandsBlockedScript)
+				// the spec passes on a build that has no native reboot at all. The
+				// nsenter call is the one the agent itself uses.
+				usable, err := runInAgent(targetNode.Name,
+					"nsenter", "-m/proc/1/ns/mnt", "--", "/bin/bash", "-c", listHostRebootMethodsScript)
 				Expect(err).ToNot(HaveOccurred(),
-					"The agent on node %q must have no usable reboot command (output: %q)", targetNode.Name, output)
+					"Failed to list the reboot commands the agent can use on node %q", targetNode.Name)
+				Expect(usable).To(BeEmpty(),
+					"The agent on node %q must have no usable reboot command", targetNode.Name)
 
 				By("Creating a SelfNodeRemediation for the node under test")
 
@@ -228,17 +254,26 @@ var _ = Describe("SNR Software Reboot",
 			})
 	})
 
-// runInAgent runs a shell script in the SNR agent container on the given node and returns its output.
-func runInAgent(nodeName, script string) (string, error) {
+// runInAgent runs a command in the SNR agent container on the given node and returns its output.
+func runInAgent(nodeName string, command ...string) (string, error) {
 	agentPod, err := pod.Pull(APIClient, agentPodNameOnNode(nodeName), medik8sparams.OperatorNs)
 	if err != nil {
 		return "", fmt.Errorf("failed to pull the agent pod on node %s: %w", nodeName, err)
 	}
 
 	output, err := agentPod.ExecCommandWithTimeout(
-		[]string{"sh", "-c", script}, medik8sparams.DefaultTimeout, snrparams.ManagerContainerName)
+		command, medik8sparams.DefaultTimeout, snrparams.ManagerContainerName)
 
 	return strings.TrimSpace(output.String()), err
+}
+
+// runOnHost runs a shell script in the mount namespace of the given node's host. It does not go
+// through the SNR agent, so that cleanup also works when the agent does not.
+func runOnHost(ctx context.Context, nodeName, script string) error {
+	_, err := helpers.RunOnNode(ctx, nodeName, snrparams.OcDebugTimeout,
+		"nsenter", "--target", "1", "--mount", "--", "/bin/bash", "-c", script)
+
+	return err
 }
 
 // verifySoftwareRebootOnly checks the annotations in which the agent records how it can reboot its
@@ -340,22 +375,10 @@ func cancelSNRCR(ctx context.Context, nodeName string) {
 	cleanupSNRCR(nodeName)
 }
 
-// recoverSoftwareRebootNode ends the remediation, gives the node an agent with working reboot
-// commands again, and waits for both. The remediation goes first: a new agent would act on it.
-func recoverSoftwareRebootNode(ctx context.Context, nodeName, agentPodName, bootID string) {
+// recoverSoftwareRebootNode ends the remediation and waits for the node and the agents. It has to run
+// before the reboot commands are unblocked: the agent would use them to act on the remediation.
+func recoverSoftwareRebootNode(ctx context.Context, nodeName string) {
 	cancelSNRCR(ctx, nodeName)
-
-	// A reboot already took the container, and the mounts in it, with it.
-	currentBootID, err := helpers.GetNodeBootIDFromAPI(ctx, APIClient, nodeName)
-	if err != nil || currentBootID == bootID {
-		if agentPod, live := agentPodIsLive(agentPodName); live {
-			if _, delErr := agentPod.DeleteAndWait(medik8sparams.DefaultTimeout); delErr != nil {
-				GinkgoWriter.Printf("WARNING: failed to delete agent pod %s, whose reboot commands are blocked: %v\n",
-					agentPodName, delErr)
-			}
-		}
-	}
-
 	Expect(helpers.WaitForNodeReady(ctx, APIClient, nodeName,
 		snrparams.DefaultPollInterval, snrparams.NodeReadyTimeout, GinkgoWriter.Printf)).To(Succeed(),
 		"Node %q must be Ready after the software reboot spec", nodeName)
