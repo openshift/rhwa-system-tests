@@ -758,3 +758,27 @@ tools/watch/sbr-watch.sh --loop -n 5
 
 Run one disruptive case at a time. These draft cases require the proposed SBR feature and do not claim a passing live run.
 Version upgrades, power loss, journal contents, workload recovery, and reboot mechanism attribution remain outside scope.
+
+### 26. Verify SBR Honors StorageBasedRemediation CRs Only in Trusted Namespaces ([RHWA-2453](https://redhat.atlassian.net/browse/RHWA-2453))
+
+Covers the trusted-namespace security boundary from storage-based-remediation
+(CVE-2026-133354 / RHSB-2026-022, the OLMv0 role-aggregation privilege
+escalation). Three specs prove the two enforcement layers end to end: the
+remediation validating webhook rejects a foreign-namespace create, the
+controller-side Gate ignores a foreign-namespace CR that reaches storage while
+admission is temporarily scoped away from one generated test namespace, and
+the manager's Gate likewise ignores a foreign-namespace
+`StorageBasedRemediationConfig` - the CVE's actual RBAC-minting primitive -
+and never mints the privileged agent footprint in the tenant namespace. All
+are nondestructive by construction: every CR targets the fake node
+`sbr-boundary-fake-node` or an empty config spec, which the specs verify
+cannot remediate anything. Full
+specification: [docs/TESTCASES/rhwa-2453-sbr-namespace-boundary.md](../../docs/TESTCASES/rhwa-2453-sbr-namespace-boundary.md).
+
+- **Operators**: SBR candidate build containing storage-based-remediation PR #235
+- **Cluster**: Any topology; no spec targets a real node or needs storage
+- **Environment**: Connected or disconnected; no NHC, SSH or storage needed
+- **Destructive**: No — a pre-fix build that honors a foreign remediation CR can only reach a `NodeNotFound` error on the fake node, and a foreign config CR can only mint cleanable test-scoped RBAC
+- **Watching it**: `tools/watch/sbr-watch.sh --loop` shows the foreign-namespace CR in its all-namespace requests block; `tools/watch/medik8s-webhook-logs.sh sbr` shows the admission 403 in the audit log and the bypassed create -> 201 -- see [tools/watch](../../tools/watch/README.md)
+- **Standalone**: `ginkgo --label-filter="operator:sbr && stability:candidate" --focus="SBR Security - Namespace Boundary" ./tests/sbr-operator/...`
+- **Pass criteria**: A foreign-namespace create is rejected by `vstoragebasedremediation.kb.io` with the boundary message (asserted through rendering-independent substrings) and is never persisted; a foreign-namespace CR that bypasses the webhook emits `IgnoredUntrustedNamespace` and never gains a finalizer or status conditions; a foreign-namespace config CR is acknowledged as ignored by the manager's Gate and never mints the `sbr-agent` ServiceAccount, DaemonSet, ClusterRoleBinding or privileged-SCC binding; cleanup removes the CRs and generated namespaces, removes any agent RBAC a pre-fix build minted, and restores the webhook selector
