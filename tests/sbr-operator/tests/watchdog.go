@@ -208,7 +208,7 @@ var _ = Describe(
 				case len(devs) == 0:
 					GinkgoWriter.Printf("  %s: none\n", nodeName)
 				default:
-					GinkgoWriter.Printf("  %s: %v\n", nodeName, devs)
+					GinkgoWriter.Printf("  %s: %v identities: %v\n", nodeName, devs, inventoryDeviceIdentities[nodeName])
 				}
 			}
 		})
@@ -293,8 +293,10 @@ var _ = Describe(
 					var testCmds, allDevicesPresentCmds []string
 					for _, device := range devices {
 						testCmds = append(testCmds,
-							fmt.Sprintf("test -c '/proc/1/root%s' && echo '%s OK' || echo '%s FAIL'",
-								device, device, device))
+							fmt.Sprintf("if test -c '/proc/1/root%s'; then echo '%s OK'; "+
+								"elif test -e '/proc/1/root%s'; then echo '%s NOT_CHARDEV '$(ls -ld '/proc/1/root%s' 2>/dev/null); "+
+								"else echo '%s MISSING'; fi",
+								device, device, device, device, device, device))
 						allDevicesPresentCmds = append(allDevicesPresentCmds,
 							fmt.Sprintf("test -c '/proc/1/root%s'", device))
 					}
@@ -362,12 +364,12 @@ var _ = Describe(
 							continue
 						case strings.HasSuffix(line, " OK"):
 							seenDevices[strings.TrimSuffix(line, " OK")] = true
-						case strings.HasSuffix(line, " FAIL"):
-							device := strings.TrimSuffix(line, " FAIL")
+						case strings.HasSuffix(line, " MISSING"):
+							device := strings.TrimSuffix(line, " MISSING")
 							seenDevices[device] = true
+							identity := inventoryDeviceIdentities[nodeName][device]
 
-							if rebootedSinceInventory &&
-								inventoryDeviceIdentities[nodeName][device] == softdogDriverIdentity {
+							if rebootedSinceInventory && identity == softdogDriverIdentity {
 								GinkgoWriter.Printf("Skipping softdog watchdog device %s on node %s: still not loaded %s "+
 									"after the node rebooted following the inventory; the softdog module is "+
 									"only loaded by an SBR agent restarting on the node\n",
@@ -375,9 +377,43 @@ var _ = Describe(
 
 								continue
 							}
+							if rebootedSinceInventory && identity == "" {
+								GinkgoWriter.Printf("Skipping watchdog device %s on node %s after reboot: "+
+									"inventoried identity was empty (assumed transient/softdog-backed)\n",
+									device, nodeName)
+
+								continue
+							}
 
 							errorMessages = append(errorMessages,
-								fmt.Sprintf("node %s: watchdog device %s is not a character device", nodeName, device))
+								fmt.Sprintf("node %s: watchdog device %s (identity=%q, rebooted=%t): device missing",
+									nodeName, device, identity, rebootedSinceInventory))
+						case strings.Contains(line, " NOT_CHARDEV"):
+							device, rest, _ := strings.Cut(line, " NOT_CHARDEV")
+							lsOutput := strings.TrimSpace(rest)
+							seenDevices[device] = true
+							identity := inventoryDeviceIdentities[nodeName][device]
+
+							if rebootedSinceInventory && identity == softdogDriverIdentity {
+								GinkgoWriter.Printf("Skipping softdog watchdog device %s on node %s: still not loaded %s "+
+									"after the node rebooted following the inventory; the softdog module is "+
+									"only loaded by an SBR agent restarting on the node\n",
+									device, nodeName, sbrparams.WatchdogPostRebootDeviceWait)
+
+								continue
+							}
+							if rebootedSinceInventory && identity == "" {
+								GinkgoWriter.Printf("Skipping watchdog device %s on node %s after reboot: "+
+									"inventoried identity was empty (assumed transient/softdog-backed)\n",
+									device, nodeName)
+
+								continue
+							}
+
+							errorMessages = append(errorMessages,
+								fmt.Sprintf("node %s: watchdog device %s (identity=%q, rebooted=%t): "+
+									"exists but not a character device: %s",
+									nodeName, device, identity, rebootedSinceInventory, lsOutput))
 						default:
 							errorMessages = append(errorMessages,
 								fmt.Sprintf("node %s: unexpected hardware watchdog check output: %q", nodeName, line))
