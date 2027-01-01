@@ -15,8 +15,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func (hooks *snrUpgradeOperatorFBCTest) selectRemediationWorker(ctx context.Context) (*corev1.Node, error) {
-	leaderNode, err := helpers.GetActiveControllerNode(ctx, APIClient, "547f6cb6.medik8s.io", hooks.owned.Name)
+// selectRemediationWorker returns a Ready worker that SNR may reboot: not a control plane node, not
+// excluded from remediation, and not hosting the active SNR controller in the given namespace.
+func selectRemediationWorker(ctx context.Context, namespace string) (*corev1.Node, error) {
+	leaderNode, err := helpers.GetActiveControllerNode(ctx, APIClient, "547f6cb6.medik8s.io", namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +40,7 @@ func (hooks *snrUpgradeOperatorFBCTest) selectRemediationWorker(ctx context.Cont
 }
 
 func (hooks *snrUpgradeOperatorFBCTest) runRemediationCycle(ctx context.Context, phase, expectedImage string) error {
-	node, err := hooks.selectRemediationWorker(ctx)
+	node, err := selectRemediationWorker(ctx, hooks.owned.Name)
 	if err != nil {
 		return err
 	}
